@@ -488,7 +488,14 @@ describe("active quote batches", () => {
     botContext.state.pendingBuys.set(getOrderKey(order), order);
   }
 
-  const runBatch = () => runWithBotContext(botContext, () => runQuoteMaintenance(wallet));
+  const liveStream = () => ({
+    seqId: 1n,
+    disconnected: false,
+    requiredSnapshotSeq: 0n,
+    buffered: [],
+  });
+  const runBatch = (stream = liveStream()) =>
+    runWithBotContext(botContext, () => runQuoteMaintenance(wallet, stream));
 
   beforeEach(() => {
     vi.setSystemTime(1_700_000_000_000);
@@ -793,12 +800,12 @@ describe("active quote batches", () => {
     expect(intent.status).toBe("completed");
   });
 
-  it("rechecks pricing after initial intent reconciliation", async () => {
+  it("rechecks pricing after reconciling an earlier epoch", async () => {
     addPendingBuy("old-buy", 300_000);
     botContext.orderIntents.getOrCreate({
       kind: "cancel-replace",
       assetId: "123",
-      epoch: 4n,
+      epoch: 3n,
       slot: "buy:450000",
       targetOrderHash: "old-buy",
       side: "buy",
@@ -816,14 +823,69 @@ describe("active quote batches", () => {
     await started.promise;
     runWithBotContext(botContext, markFairValueStale);
     pending.resolve({
-      epoch: 4n,
-      buys: Array.from(botContext.state.pendingBuys.values()) as PendingOrder[],
+      epoch: 3n,
+      buys: [],
       sells: [],
     });
 
     expect(await batch).toBe("paused");
     expect(apiSendOrder).not.toHaveBeenCalled();
     expect(apiCancelReplaceOrder).not.toHaveBeenCalled();
+  });
+
+  it.each(["CANCELLED", "CANCEL_NOT_COMMITTED"])(
+    "blocks dependent placements while a %s target is still live",
+    async (status) => {
+      Object.assign(botContext.config, { LEVELS_PER_SIDE: 1 });
+      addPendingBuy("keep-buy", 500_000, 50_000_000);
+      addPendingBuy("cancel-buy", 300_000);
+      apiCancelOrder.mockResolvedValue({ data: { status } });
+      await runBatch();
+      expect(apiCancelOrder).toHaveBeenCalledOnce();
+      expect(apiGetPending).not.toHaveBeenCalled();
+      expect(apiSendOrder).not.toHaveBeenCalled();
+
+      const order = botContext.state.pending.get("cancel-buy")!;
+      botContext.state.pending.delete(order.id);
+      botContext.state.pendingBuys.delete(getOrderKey(order));
+      await runBatch();
+      expect(apiSendOrder).toHaveBeenCalledOnce();
+      expect(apiGetPending).not.toHaveBeenCalled();
+    },
+  );
+
+  it("holds a replacement's slot after its target disappears until the replacement is confirmed", async () => {
+    const intent = botContext.orderIntents.getOrCreate({
+      kind: "cancel-replace",
+      assetId: "123",
+      epoch: 4n,
+      slot: "buy:500000",
+      side: "buy",
+      price: 500_000,
+      size: 5_000_000,
+      targetOrderHash: "gone",
+    });
+    intent.expectedOrderHash = "unconfirmed";
+    botContext.orderIntents.markAccepted(intent);
+    await runBatch();
+    expect(apiGetPending).not.toHaveBeenCalled();
+    expect(apiSendOrder).toHaveBeenCalledTimes(3);
+    expect(
+      apiSendOrder.mock.calls.some(([, order]) => order.side === "buy" && order.price === 500_000),
+    ).toBe(false);
+    expect(botContext.orderIntents.getOutstanding()).toContain(intent);
+  });
+
+  it("pauses dependent placements when the stream disconnects during a POST", async () => {
+    const stream = liveStream();
+    addPendingBuy("old-buy", 300_000);
+    apiCancelReplaceOrder.mockImplementationOnce(async () => {
+      stream.disconnected = true;
+      return replaced;
+    });
+    expect(await runBatch(stream)).toBe("paused");
+    expect(apiSendOrder).not.toHaveBeenCalled();
+    expect(apiGetPending).not.toHaveBeenCalled();
   });
 
   it.each([false, true])(

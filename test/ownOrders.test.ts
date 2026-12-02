@@ -8,6 +8,8 @@ import { createBotContext, runWithBotContext } from "../src/runtime/context.js";
 import {
   applyOwnOrderUpdate,
   finishOwnOrderSubmission,
+  prepareOwnOrder,
+  processOwnMarketUpdate,
   reconcileOwnOrderSnapshot,
   registerOwnOrder,
 } from "../src/runtime/ownOrders.js";
@@ -188,6 +190,35 @@ describe("own order tracking", () => {
       expect([...bot.state.pendingBuys.values()]).toEqual([replacement]);
     });
   });
+
+  it.each([true, false])(
+    "settles a replacement after both legs are observed (cancel first=%s)",
+    (cancelFirst) => {
+      const bot = context();
+      runWithBotContext(bot, () => {
+        reconcileOwnOrderSnapshot(snapshot(10n, [order()]));
+        const replacement = order({ id: "replacement", price: 410_000 });
+        const intent = bot.orderIntents.getOrCreate({
+          kind: "cancel-replace",
+          assetId: "1",
+          epoch: 3n,
+          slot: "buy:410000",
+          side: "buy",
+          price: replacement.price,
+          size: replacement.size,
+          targetOrderHash: order().id,
+        });
+        prepareOwnOrder(intent, replacement.id);
+        processOwnMarketUpdate(cancelFirst ? cancelled(11n) : opened(11n, replacement));
+        expect(bot.orderIntents.getOutstanding()).toContain(intent);
+        reconcileOwnOrderSnapshot(snapshot(11n, cancelFirst ? [] : [order(), replacement]));
+        expect(bot.orderIntents.getOutstanding()).toContain(intent);
+        processOwnMarketUpdate(cancelFirst ? opened(12n, replacement) : cancelled(12n));
+        expect(intent.outcome).toBe("cancel-replace-succeeded");
+        expect(bot.orderIntents.getOutstanding()).toEqual([]);
+      });
+    },
+  );
 
   it("does not remove the old order when an unconfirmed replacement is rejected", () => {
     const bot = context();

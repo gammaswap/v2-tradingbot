@@ -230,7 +230,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     !CFG.IS_TAKER &&
     (now >= context.nextQuote || actions.tradeOccurred || actions.needsResync || oracleRepriceDue)
   ) {
-    const result = await runQuoteMaintenance(wallet);
+    const result = await runQuoteMaintenance(wallet, context.privateStream);
     if (result === "paused" && shouldPauseForFairValue(STATE.book)) {
       await cancelQuotesWhileStale(wallet);
     }

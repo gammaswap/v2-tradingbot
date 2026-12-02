@@ -44,6 +44,8 @@ import { TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { makeQuoteSlot, planOrders } from "./orderPlanner.js";
 import { canTradeCurrentAsset, isCurrentEpochExpired } from "./tradingGuards.js";
 import { prepareOwnOrder, finishIntentSubmission, reconcileOwnOrderSnapshot } from "./ownOrders.js";
+import type { PrivateStream } from "./marketData.js";
+import type { TrackedOrderIntent } from "./orderIntent.js";
 import { applyPositionSnapshot } from "./inventory.js";
 import { reconcileAssetEpoch } from "./assetLifecycle.js";
 import { RUNTIME_ORDER_INTENTS as ORDER_INTENTS } from "./context.js";
@@ -358,7 +360,14 @@ async function submitQuoteGroup<T>(
   }
 }
 
-export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "paused" | void> {
+function streamReady(stream?: PrivateStream): boolean {
+  return !stream || (!stream.disconnected && stream.seqId != null);
+}
+
+export async function runQuoteMaintenance(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<"reprice" | "paused" | void> {
   if (CFG.IS_TAKER) {
     logger.debug("quote maintenance skipped: bot is configured as taker");
     return;
@@ -376,8 +385,9 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
     return;
   }
 
-  await reconcileCancelReplaceIntents(wallet);
-  await reconcilePlaceIntents(wallet);
+  if (!streamReady(stream)) return "paused";
+  await reconcileQuoteIntents(wallet, stream);
+  if (!streamReady(stream) || book.epoch !== STATE.epoch) return "paused";
 
   if (!canTradeCurrentAsset(STATE)) return;
   if (shouldPauseForFairValue(book)) return "paused";
@@ -460,6 +470,7 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
   const checkBatch = (): "current" | "reprice" | "paused" => {
     const currentBook = STATE.book;
     if (
+      !streamReady(stream) ||
       !currentBook ||
       !canTradeCurrentAsset(STATE) ||
       STATE.epoch !== batchEpoch ||
@@ -486,6 +497,15 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
 
   await submitQuoteGroup(cancelReplaces, async (instr) => {
     const quoteSlot = instr.quoteSlot ?? makeQuoteSlot(instr.side, instr.price);
+    const conflicts = ORDER_INTENTS.getOutstanding().some(
+      (intent) =>
+        intent.epoch === batchEpoch &&
+        ((intent.kind === "cancel" && intent.targetOrderHash === instr.cancelId) ||
+          (intent.kind !== "cancel" &&
+            intent.slot === quoteSlot &&
+            (intent.kind === "place" || intent.targetOrderHash !== instr.cancelId))),
+    );
+    if (conflicts) return;
     const existingReplacement = ORDER_INTENTS.getOutstanding("cancel-replace").find(
       (intent) =>
         intent.kind === "cancel-replace" &&
@@ -495,6 +515,10 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
     if (existingReplacement && existingReplacement.status !== "unknown") {
       return;
     }
+    const observedReplacement =
+      existingReplacement?.expectedOrderHash &&
+      STATE.ownOrders.orders.get(existingReplacement.expectedOrderHash);
+    if (observedReplacement && observedReplacement.status !== "submitted") return;
     if (existingReplacement && !ORDER_INTENTS.canAttempt(existingReplacement)) {
       return;
     }
@@ -563,7 +587,15 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
   if (afterReplacements !== "current") return afterReplacements;
 
   const cancels = buyCancels.concat(sellCancels);
+  const replacingTargets = new Set(
+    ORDER_INTENTS.getOutstanding("cancel-replace").flatMap((intent) =>
+      intent.kind === "cancel-replace" && intent.epoch === batchEpoch
+        ? [intent.targetOrderHash]
+        : [],
+    ),
+  );
   for (const orderHash of cancels) {
+    if (replacingTargets.has(orderHash)) continue;
     ORDER_INTENTS.getOrCreate({
       kind: "cancel",
       assetId: CFG.ASSET_ID,
@@ -573,16 +605,22 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
     });
   }
 
-  const cancellationsReady = await reconcileOrderIntents(wallet);
+  const cancellationsReady = await reconcileOrderIntents(wallet, stream);
   const afterCancellations = checkBatch();
   if (afterCancellations !== "current") return afterCancellations;
 
-  if (!cancellationsReady) {
+  if (
+    !cancellationsReady ||
+    cancels.some((id) => replacingTargets.has(id) && STATE.pending.has(id))
+  ) {
     logger.warn("quote maintenance paused: unresolved cancellations remain");
     return;
   }
 
   const newOrders = buyNewOrders.concat(sellNewOrders);
+  const occupiedSlots = new Set(
+    Array.from(STATE.pending.values(), (order) => makeQuoteSlot(order.side, order.price)),
+  );
   await submitQuoteGroup(newOrders, async (instr) => {
     const slot = instr.quoteSlot ?? makeQuoteSlot(instr.side, instr.price);
     if (
@@ -594,6 +632,13 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
     ) {
       return;
     }
+    if (
+      occupiedSlots.has(slot) ||
+      ORDER_INTENTS.getOutstanding("cancel-replace").some(
+        (intent) => intent.epoch === batchEpoch && intent.slot === slot,
+      )
+    )
+      return;
     const existingPlace = ORDER_INTENTS.getOutstanding("place").find(
       (candidate) =>
         candidate.kind === "place" && candidate.epoch === batchEpoch && candidate.slot === slot,
@@ -666,177 +711,102 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
   );
 }
 
-/**
- * Verifies that every outstanding ordinary cancellation has reached a
- * terminal target-order state before passive orders are placed. A target that
- * disappeared from pending orders is considered complete: it was canceled or
- * filled before the cancellation could finish.
- */
-export async function reconcileOrderIntents(wallet: Wallet): Promise<boolean> {
-  const cancellations = ORDER_INTENTS.getOutstanding("cancel");
-  if (cancellations.length === 0) return true;
-
-  const pendingByEpoch = new Map<string, Set<string>>();
-  for (const intent of cancellations) {
-    const epochKey = intent.epoch.toString();
-    if (pendingByEpoch.has(epochKey)) continue;
+/** Current-epoch callers with a synchronized stream read the live map, including across POST awaits. */
+async function pendingViews(wallet: Wallet, intents: TrackedOrderIntent[], stream?: PrivateStream) {
+  const views = new Map<bigint, Pick<Set<string>, "has">>();
+  for (const epoch of new Set(intents.map((intent) => intent.epoch))) {
+    if (stream && epoch === STATE.epoch) {
+      if (streamReady(stream)) views.set(epoch, STATE.pending);
+      continue;
+    }
     try {
-      const pending = await apiGetPending(wallet.address, intent.epoch);
-      pendingByEpoch.set(
-        epochKey,
-        new Set([
-          ...pending.buys.map((order) => order.id),
-          ...pending.sells.map((order) => order.id),
-        ]),
-      );
-    } catch (e: unknown) {
-      logger.warn(`unable to reconcile cancellations for epoch ${epochKey}:`, errorMessage(e));
-      return false;
+      const snapshot = await apiGetPending(wallet.address, epoch);
+      views.set(epoch, new Set([...snapshot.buys, ...snapshot.sells].map((order) => order.id)));
+    } catch (error) {
+      logger.warn(`unable to reconcile pending orders for epoch ${epoch}:`, errorMessage(error));
     }
   }
+  return views;
+}
 
-  let attemptedCancellation = false;
+export async function reconcileOrderIntents(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<boolean> {
+  const cancellations = ORDER_INTENTS.getOutstanding("cancel");
+  if (cancellations.length === 0) return true;
+  const epoch = STATE.epoch;
+  const views = await pendingViews(wallet, cancellations, stream);
+  if (
+    !streamReady(stream) ||
+    STATE.epoch !== epoch ||
+    cancellations.some((i) => !views.has(i.epoch))
+  )
+    return false;
 
+  const remoteAttempts = new Set<bigint>();
   await submitQuoteGroup(cancellations, async (intent) => {
     if (intent.kind !== "cancel") return;
-    const pending = pendingByEpoch.get(intent.epoch.toString());
-    if (pending?.has(intent.targetOrderHash)) {
-      if (!ORDER_INTENTS.canAttempt(intent)) return;
-      attemptedCancellation = true;
-      ORDER_INTENTS.markAttempted(intent);
-      try {
-        const response = await apiCancelOrder(
-          wallet,
-          intent.epoch,
-          intent.targetOrderHash,
-          intent.nonce,
-        );
-        handleCancelResponse(intent, response);
-        logger.info("cancellation submitted", {
-          id: intent.targetOrderHash,
-          attempt: intent.attempts,
-        });
-      } catch (e: unknown) {
-        ORDER_INTENTS.markUnknown(intent);
-        logger.warn(`failed to cancel id: ${intent.targetOrderHash}, error:`, errorMessage(e));
-      }
-    } else {
+    if (!views.get(intent.epoch)!.has(intent.targetOrderHash)) {
       ORDER_INTENTS.markCompleted(intent);
+      return;
+    }
+    if (!ORDER_INTENTS.canAttempt(intent)) return;
+    if (!stream || intent.epoch !== epoch) remoteAttempts.add(intent.epoch);
+    ORDER_INTENTS.markAttempted(intent);
+    try {
+      const response = await apiCancelOrder(
+        wallet,
+        intent.epoch,
+        intent.targetOrderHash,
+        intent.nonce,
+      );
+      handleCancelResponse(intent, response);
+      logger.info("cancellation submitted", {
+        id: intent.targetOrderHash,
+        attempt: intent.attempts,
+      });
+    } catch (error) {
+      ORDER_INTENTS.markUnknown(intent);
+      logger.warn(`failed to cancel id: ${intent.targetOrderHash}, error:`, errorMessage(error));
     }
   });
 
-  // Re-read pending state after submitting cancellations. This prevents new
-  // orders from being placed merely because the cancellation request was
-  // accepted while the old order was still active.
-  const remaining = ORDER_INTENTS.getOutstanding("cancel");
-  if (remaining.length === 0) return true;
-  if (!attemptedCancellation) return false;
-
-  const verificationByEpoch = new Map<string, Set<string>>();
-
-  for (const intent of remaining) {
+  // Re-read only remote epochs that received a POST. The current epoch's map is live.
+  const remote = cancellations.filter((intent) => remoteAttempts.has(intent.epoch));
+  const verified = remote.length ? await pendingViews(wallet, remote) : views;
+  if (!streamReady(stream) || STATE.epoch !== epoch) return false;
+  let ready = true;
+  for (const intent of cancellations) {
     if (intent.kind !== "cancel") continue;
-    const epochKey = intent.epoch.toString();
-    try {
-      let pendingIds = verificationByEpoch.get(epochKey);
-      if (!pendingIds) {
-        const result = await apiGetPending(wallet.address, intent.epoch);
-        pendingIds = new Set([
-          ...result.buys.map((order) => order.id),
-          ...result.sells.map((order) => order.id),
-        ]);
-        verificationByEpoch.set(epochKey, pendingIds);
-      }
-      const stillPending = pendingIds?.has(intent.targetOrderHash) ?? false;
-      if (!stillPending) ORDER_INTENTS.markCompleted(intent);
-    } catch (e: unknown) {
-      logger.warn(`unable to verify cancellation ${intent.targetOrderHash}:`, errorMessage(e));
-    }
+    const pending = (remoteAttempts.has(intent.epoch) ? verified : views).get(intent.epoch);
+    if (pending?.has(intent.targetOrderHash) === false) ORDER_INTENTS.markCompleted(intent);
+    else ready = false;
   }
-
-  return ORDER_INTENTS.getOutstanding("cancel").length === 0;
+  return ready;
 }
 
-/**
- * Passive orders do not need to reserve a quote slot forever after the API has
- * accepted them. Once the pending snapshot has observed the request hash, the
- * request is no longer retryable. If an accepted order is absent, it has also
- * reached a terminal state from the bot's perspective (filled, canceled, or
- * otherwise removed by the relayer).
- *
- * Unknown requests are kept retryable when they are absent because the bot
- * still does not know whether the original submission reached the relayer.
- */
-export async function reconcilePlaceIntents(wallet: Wallet): Promise<void> {
-  const places = ORDER_INTENTS.getOutstanding("place").filter(
-    (intent) => intent.kind === "place" && intent.timeInForce !== TimeInForce.IOC,
+/** Current-epoch intents are settled by the stream and its sequence-aware recovery snapshot. */
+async function reconcileQuoteIntents(wallet: Wallet, stream?: PrivateStream): Promise<void> {
+  const intents = ORDER_INTENTS.getOutstanding().filter(
+    (intent) =>
+      intent.kind !== "cancel" &&
+      intent.timeInForce !== TimeInForce.IOC &&
+      (!stream || intent.epoch !== STATE.epoch),
   );
-  if (places.length === 0) return;
-
-  const pendingByEpoch = new Map<string, Set<string>>();
-  for (const intent of places) {
-    const epochKey = intent.epoch.toString();
-    if (pendingByEpoch.has(epochKey)) continue;
-    try {
-      const pending = await apiGetPending(wallet.address, intent.epoch);
-      pendingByEpoch.set(
-        epochKey,
-        new Set([
-          ...pending.buys.map((order) => order.id),
-          ...pending.sells.map((order) => order.id),
-        ]),
-      );
-      if (intent.epoch === STATE.epoch) reconcileOwnOrderSnapshot(pending);
-    } catch (e: unknown) {
-      logger.warn(`unable to reconcile passive orders for epoch ${epochKey}:`, errorMessage(e));
-    }
-  }
-
-  for (const intent of places) {
-    if (intent.kind !== "place") continue;
-    const pending = pendingByEpoch.get(intent.epoch.toString());
-    const requestIsPending = intent.requestHash != null && pending?.has(intent.requestHash);
-    if ((intent.status === "accepted" && !intent.expectedOrderHash) || requestIsPending) {
-      ORDER_INTENTS.markCompleted(intent);
-    }
-  }
-}
-
-/**
- * A target order may have one unresolved cancel-replace at a time. Once the
- * target disappears from pending orders, the cancel leg has reached a terminal
- * state and a later quote pass may plan a new replacement if needed.
- */
-export async function reconcileCancelReplaceIntents(wallet: Wallet): Promise<void> {
-  const replacements = ORDER_INTENTS.getOutstanding("cancel-replace");
-  const pendingByEpoch = new Map<string, Set<string>>();
-
-  for (const intent of replacements) {
-    if (intent.kind !== "cancel-replace") continue;
-    const epochKey = intent.epoch.toString();
-    if (pendingByEpoch.has(epochKey)) continue;
-    try {
-      const pending = await apiGetPending(wallet.address, intent.epoch);
-      pendingByEpoch.set(
-        epochKey,
-        new Set([
-          ...pending.buys.map((order) => order.id),
-          ...pending.sells.map((order) => order.id),
-        ]),
-      );
-      if (intent.epoch === STATE.epoch) reconcileOwnOrderSnapshot(pending);
-    } catch (e: unknown) {
-      logger.warn(`unable to reconcile cancel-replaces for epoch ${epochKey}:`, errorMessage(e));
-    }
-  }
-
-  for (const intent of replacements) {
-    if (intent.kind !== "cancel-replace") continue;
-    const pending = pendingByEpoch.get(intent.epoch.toString());
-    if (
-      pending &&
-      !pending.has(intent.targetOrderHash) &&
-      (!intent.expectedOrderHash || pending.has(intent.expectedOrderHash))
+  if (!intents.length) return;
+  const views = await pendingViews(wallet, intents);
+  for (const intent of intents) {
+    const view = views.get(intent.epoch);
+    if (!view) continue;
+    if (intent.kind === "place") {
+      const hash = intent.expectedOrderHash ?? intent.requestHash;
+      if (hash && view.has(hash)) ORDER_INTENTS.markCompleted(intent);
+    } else if (
+      intent.kind === "cancel-replace" &&
+      !view.has(intent.targetOrderHash) &&
+      intent.expectedOrderHash &&
+      view.has(intent.expectedOrderHash)
     ) {
       ORDER_INTENTS.markCompleted(intent);
     }

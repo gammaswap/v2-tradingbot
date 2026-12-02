@@ -217,18 +217,24 @@ export function reconcileOwnOrderSnapshot(
   }
 
   const acceptedBeforeSnapshot = new Set(acknowledged);
+  const awaitingTargetClosure = new Set<string>();
   for (const intent of INTENTS.getOutstanding()) {
     const hash = intent.expectedOrderHash;
     if (intent.epoch !== snapshot.epoch || !hash) continue;
     if (!present.has(hash)) {
       // A request still in flight when the snapshot began may yet reach the exchange.
-      if (!acceptedBeforeSnapshot.has(intent)) continue;
       const tracked = tracking.orders.get(hash);
+      if (!acceptedBeforeSnapshot.has(intent) && (!tracked || tracked.status === "submitted"))
+        continue;
       if (tracked?.status === "submitted") {
         tracked.status = "closed";
         tracked.order = { ...tracked.order, size: 0 };
         tracked.seqId = snapshot.seqId;
       }
+    }
+    if (intent.kind === "cancel-replace" && present.has(intent.targetOrderHash)) {
+      awaitingTargetClosure.add(hash);
+      continue;
     }
     INTENTS.markCompleted(
       intent,
@@ -247,6 +253,7 @@ export function reconcileOwnOrderSnapshot(
     if (
       isClosed(tracked) &&
       !tracked.submissionPending &&
+      !awaitingTargetClosure.has(id) &&
       tracked.seqId != null &&
       snapshot.seqId >= tracked.seqId &&
       inventory?.epoch === snapshot.epoch &&
@@ -293,10 +300,22 @@ export function processOwnMarketUpdate(
   }
   for (const intent of INTENTS.getOutstanding()) {
     if (intent.epoch !== update.epoch) continue;
-    if (intent.expectedOrderHash === tracked.order.id && tracked.status !== "submitted") {
-      if (intent.kind === "cancel-replace")
+    if (intent.kind === "cancel-replace") {
+      if (
+        intent.expectedOrderHash !== tracked.order.id &&
+        intent.targetOrderHash !== tracked.order.id
+      )
+        continue;
+      const replacement =
+        intent.expectedOrderHash && STATE.ownOrders.orders.get(intent.expectedOrderHash);
+      if (
+        replacement &&
+        replacement.status !== "submitted" &&
+        !STATE.pending.has(intent.targetOrderHash)
+      )
         INTENTS.markCompleted(intent, "cancel-replace-succeeded");
-      else if (tracked.status === "filled") INTENTS.markCompleted(intent, "order-filled");
+    } else if (intent.expectedOrderHash === tracked.order.id && tracked.status !== "submitted") {
+      if (tracked.status === "filled") INTENTS.markCompleted(intent, "order-filled");
       else if (tracked.status === "cancelled") INTENTS.markCompleted(intent, "order-cancelled");
       else
         INTENTS.markCompleted(
