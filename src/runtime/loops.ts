@@ -538,17 +538,23 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
       });
     ORDER_INTENTS.markAttempted(intent);
     try {
-      const response = await apiCancelReplaceOrder(wallet, {
-        epoch: batchEpoch,
-        orderHash: instr.cancelId,
-        side: instr.side,
-        price: instr.price,
-        size: instr.size,
-        allOrNothing: false,
-        timeInForce: TimeInForce.ALO,
-        nonce: intent.nonce,
-        replacementNonce: intent.replacementNonce!,
-      });
+      const response = await apiCancelReplaceOrder(
+        wallet,
+        {
+          epoch: batchEpoch,
+          orderHash: instr.cancelId,
+          side: instr.side,
+          price: instr.price,
+          size: instr.size,
+          allOrNothing: false,
+          timeInForce: TimeInForce.ALO,
+          nonce: intent.nonce,
+          replacementNonce: intent.replacementNonce!,
+        },
+        (orderHash) => {
+          intent.expectedOrderHash = orderHash;
+        },
+      );
       handleCancelReplaceResponse(intent, response);
       logger.info(`cancel replace`, {
         price: instr.price,
@@ -636,14 +642,20 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
     if (intent.kind !== "place") return;
     ORDER_INTENTS.markAttempted(intent);
     try {
-      const response = await apiSendOrder(wallet, {
-        epoch: batchEpoch,
-        side: intent.side,
-        price: intent.price,
-        size: intent.size,
-        tif: TimeInForce.ALO,
-        nonce: intent.nonce,
-      });
+      const response = await apiSendOrder(
+        wallet,
+        {
+          epoch: batchEpoch,
+          side: intent.side,
+          price: intent.price,
+          size: intent.size,
+          tif: TimeInForce.ALO,
+          nonce: intent.nonce,
+        },
+        (orderHash) => {
+          intent.expectedOrderHash = orderHash;
+        },
+      );
       handlePlaceOrderResponse(intent, response);
       logger.info("placed order", { price: instr.price, size: instr.size, side: instr.side });
     } catch (e: unknown) {
@@ -977,14 +989,20 @@ export async function runAggression(wallet: Wallet) {
   });
   try {
     ORDER_INTENTS.markAttempted(intent);
-    const resp = await apiSendOrder(wallet, {
-      epoch: STATE.epoch,
-      side,
-      price: aggressivePrice,
-      size: tradeQty,
-      tif: TimeInForce.IOC,
-      nonce: intent.nonce,
-    });
+    const resp = await apiSendOrder(
+      wallet,
+      {
+        epoch: STATE.epoch,
+        side,
+        price: aggressivePrice,
+        size: tradeQty,
+        tif: TimeInForce.IOC,
+        nonce: intent.nonce,
+      },
+      (orderHash) => {
+        intent.expectedOrderHash = orderHash;
+      },
+    );
     handlePlaceOrderResponse(intent, resp);
     logger.info("aggressed", {
       side,

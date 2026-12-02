@@ -29,6 +29,7 @@ function noteOrderExpiry(intent: TrackedOrderIntent, reason: unknown): boolean {
 
 export function handleOrderExpiryError(intent: TrackedOrderIntent, error: unknown): boolean {
   if (
+    !ORDER_INTENTS.awaitsConfirmation(intent) ||
     intent.kind === "cancel" ||
     !(error instanceof HttpResponseError) ||
     error.status !== 400 ||
@@ -58,6 +59,7 @@ function startQuoteCooldown(intent: TrackedOrderIntent, reason: string): void {
 }
 
 export function handlePlaceOrderResponse(intent: TrackedOrderIntent, response: ApiResponse): void {
+  if (!ORDER_INTENTS.awaitsConfirmation(intent)) return;
   const status = response.data?.status;
   const outcomes: Record<string, IntentOutcome> = {
     ACCEPTED: "order-accepted",
@@ -79,6 +81,7 @@ export function handlePlaceOrderResponse(intent: TrackedOrderIntent, response: A
 }
 
 export function handleCancelResponse(intent: TrackedOrderIntent, response: ApiResponse): void {
+  if (!ORDER_INTENTS.awaitsConfirmation(intent)) return;
   const status = response.data?.status;
   if (status === "CANCELLED") {
     ORDER_INTENTS.markCompleted(intent, "cancel-succeeded", requestHash(response));
@@ -99,6 +102,7 @@ export function handleCancelReplaceResponse(
   intent: TrackedOrderIntent,
   response: ApiResponse,
 ): void {
+  if (!ORDER_INTENTS.awaitsConfirmation(intent)) return;
   const data = response.data ?? {};
   const status = data.status;
   const cancelStatus = data.cancel?.status;

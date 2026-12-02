@@ -23,6 +23,73 @@ function place(slot: string) {
 }
 
 describe("intent response handling", () => {
+  it.each(["place", "cancel", "cancel-replace"] as const)(
+    "ignores late %s responses after completion and reuse of the same intent ID",
+    (kind) => {
+      const bot = createBotContext({ ASSET_ID: "1", ORDER_FAILURE_COOLDOWN_MS: 5000 });
+      bot.state.epoch = 3n;
+      const input = {
+        kind,
+        assetId: "1",
+        epoch: 3n,
+        slot: "bid",
+        side: "buy" as const,
+        price: 400_000,
+        size: 1_000_000,
+        targetOrderHash: "old-order",
+      };
+      runWithBotContext(bot, () => {
+        const manager = bot.orderIntents;
+        const old = manager.getOrCreate(input);
+        const outcome = kind === "cancel" ? "cancel-succeeded" : "order-filled";
+        manager.markAttempted(old);
+        manager.markCompleted(old, outcome);
+        // A transport error arriving even before slot reuse must not revive the intent.
+        manager.markUnknown(old);
+        expect(manager.getOutstanding()).toEqual([]);
+
+        const current = manager.getOrCreate(input);
+        expect(current.intentId).toBe(old.intentId);
+        expect(current.nonce).not.toBe(old.nonce);
+        if (kind === "place") {
+          handlePlaceOrderResponse(old, { data: { status: "ACCEPTED" } });
+          handlePlaceOrderResponse(old, { data: { status: "REJECTED", reason: "MARKET_EXPIRED" } });
+        } else if (kind === "cancel") {
+          handleCancelResponse(old, { data: { status: "CANCELLED" } });
+        } else {
+          handleCancelReplaceResponse(old, {
+            data: { status: "REPLACEMENT_FAILED", reason: "MARKET_EXPIRED" },
+          });
+        }
+        handleOrderExpiryError(
+          old,
+          new HttpResponseError(400, "Bad Request", { error: "EPOCH_EXPIRING" }),
+        );
+        manager.markUnknown(old);
+        expect(manager.getOutstanding()).toEqual([current]);
+        expect(current.status).toBe("reserved");
+        expect(old.status).toBe("completed");
+        expect(old.outcome).toBe(outcome);
+        expect(bot.state.expiredEpoch).toBeNull();
+        expect(bot.state.aggressionBlockedEpoch).toBeNull();
+        expect(
+          bot.quoteCooldowns.isCoolingDown({ assetId: "1", epoch: 3n, quoteSlot: "bid" }),
+        ).toBe(false);
+      });
+    },
+  );
+
+  it("preserves a confirmed intent when a timeout or rejection arrives", () => {
+    const intent = place("already-confirmed");
+    ORDER_INTENTS.markAccepted(intent, "confirmed");
+    ORDER_INTENTS.markUnknown(intent);
+    handlePlaceOrderResponse(intent, { data: { status: "REJECTED" } });
+    expect(intent.status).toBe("accepted");
+    expect(intent.requestHash).toBe("confirmed");
+    expect(ORDER_INTENTS.canAttempt(intent)).toBe(false);
+    ORDER_INTENTS.markCompleted(intent);
+  });
+
   it("completes accepted new-order submissions without requiring a fill", () => {
     const intent = place("accepted");
 

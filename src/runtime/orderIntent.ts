@@ -50,6 +50,7 @@ export type TrackedOrderIntent = OrderIntentInput & {
   status: IntentStatus;
   attempts: number;
   lastAttemptAt: number | null;
+  expectedOrderHash: string | null;
   requestHash: string | null;
   nextRetryAt: number;
   outcome?: IntentOutcome;
@@ -101,6 +102,7 @@ export class OrderIntentManager {
       status: "reserved" as const,
       attempts: 0,
       lastAttemptAt: null,
+      expectedOrderHash: null,
       requestHash: null,
       nextRetryAt: 0,
       replacementNonce: normalized.kind === "cancel-replace" ? this.nonceManager.next() : undefined,
@@ -119,11 +121,21 @@ export class OrderIntentManager {
       );
   }
 
+  private isCurrent(intent: TrackedOrderIntent): boolean {
+    // A later submission can reuse the same logical ID with a new nonce.
+    return this.store.get(intent.intentId) === intent;
+  }
+
+  awaitsConfirmation(intent: TrackedOrderIntent): boolean {
+    return this.isCurrent(intent) && intent.status !== "accepted";
+  }
+
   canAttempt(intent: TrackedOrderIntent, now = Date.now()): boolean {
-    return now >= intent.nextRetryAt;
+    return this.awaitsConfirmation(intent) && now >= intent.nextRetryAt;
   }
 
   markAttempted(intent: TrackedOrderIntent): void {
+    if (!this.awaitsConfirmation(intent)) return;
     intent.status = "attempted";
     intent.attempts += 1;
     const now = Date.now();
@@ -134,12 +146,14 @@ export class OrderIntentManager {
   }
 
   markAccepted(intent: TrackedOrderIntent, requestHash: string | null = null): void {
+    if (!this.awaitsConfirmation(intent)) return;
     intent.status = "accepted";
     intent.requestHash = requestHash;
     this.store.set(intent);
   }
 
   markUnknown(intent: TrackedOrderIntent, requestHash: string | null = null): void {
+    if (!this.awaitsConfirmation(intent)) return;
     intent.status = "unknown";
     if (requestHash != null) intent.requestHash = requestHash;
     this.store.set(intent);
@@ -149,12 +163,14 @@ export class OrderIntentManager {
     outcome?: IntentOutcome,
     requestHash: string | null = null,
   ): void {
+    if (!this.isCurrent(intent)) return;
     intent.status = "completed";
     intent.outcome = outcome;
     if (requestHash != null) intent.requestHash = requestHash;
     this.store.set(intent);
   }
   markUnfulfillable(intent: TrackedOrderIntent): void {
+    if (!this.isCurrent(intent)) return;
     intent.status = "unfulfillable";
     this.store.set(intent);
   }

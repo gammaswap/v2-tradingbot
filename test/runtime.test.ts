@@ -533,7 +533,8 @@ describe("active quote batches", () => {
       const allStarted = deferred<void>();
       const submit = kind === "place" ? apiSendOrder : apiCancelReplaceOrder;
       let submitted = 0;
-      submit.mockImplementation(() => {
+      submit.mockImplementation((_wallet, order, onPrepared) => {
+        onPrepared(`order-${order.replacementNonce ?? order.nonce}`);
         const response = responses[submitted++];
         if (submitted === count) allStarted.resolve();
         return response.promise;
@@ -551,6 +552,10 @@ describe("active quote batches", () => {
       const intents = botContext.orderIntents.getOutstanding(kind);
       expect(intents).toHaveLength(count);
       expect(intents.every((intent) => intent.status === "attempted")).toBe(true);
+      for (const intent of intents) {
+        expect(intent.expectedOrderHash).toBe(`order-${intent.replacementNonce ?? intent.nonce}`);
+        expect(intent.requestHash).toBeNull();
+      }
       expect(new Set(intents.map((intent) => intent.nonce)).size).toBe(count);
       setFairValue(600_000);
 
