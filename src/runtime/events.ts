@@ -2,9 +2,11 @@ import type { WebSocketMarketUpdate, WebSocketTradeUpdate } from "@gammaswap/v2-
 
 export type RuntimeEvent =
   | { type: "market"; update: WebSocketMarketUpdate }
+  | { type: "market-disconnected" }
   | { type: "market-resync"; reason: string }
   | { type: "market-resolved"; epoch: bigint }
   | { type: "market-trade"; update: WebSocketTradeUpdate }
+  | { type: "own-order-changed"; epoch: bigint; trade: boolean }
   | { type: "oracle-state-changed" };
 
 export class RuntimeEventQueue {

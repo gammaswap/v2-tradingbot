@@ -70,6 +70,10 @@ export function handlePlaceOrderResponse(intent: TrackedOrderIntent, response: A
   };
   const outcome = outcomes[status];
   if (outcome != null) {
+    if (intent.expectedOrderHash && outcome !== "order-rejected") {
+      ORDER_INTENTS.markAccepted(intent, requestHash(response));
+      return;
+    }
     ORDER_INTENTS.markCompleted(intent, outcome, requestHash(response));
     if (outcome === "order-rejected") {
       noteOrderExpiry(intent, response.data?.reason);
@@ -84,7 +88,7 @@ export function handleCancelResponse(intent: TrackedOrderIntent, response: ApiRe
   if (!ORDER_INTENTS.awaitsConfirmation(intent)) return;
   const status = response.data?.status;
   if (status === "CANCELLED") {
-    ORDER_INTENTS.markCompleted(intent, "cancel-succeeded", requestHash(response));
+    ORDER_INTENTS.markAccepted(intent, requestHash(response));
   } else if (status === "CANCEL_FAILED") {
     // The target order is already gone, so the cancellation goal is
     // complete even though this request did not cancel it.
@@ -110,7 +114,8 @@ export function handleCancelReplaceResponse(
   noteOrderExpiry(intent, data.replacement?.reason ?? data.reason);
 
   if (status === "SUCCESS") {
-    ORDER_INTENTS.markCompleted(intent, "cancel-replace-succeeded", hash);
+    if (intent.expectedOrderHash) ORDER_INTENTS.markAccepted(intent, hash);
+    else ORDER_INTENTS.markCompleted(intent, "cancel-replace-succeeded", hash);
   } else if (status === "CANCEL_FAILED") {
     ORDER_INTENTS.markCompleted(intent, "cancel-already-completed", hash);
   } else if (status === "CANCEL_NOT_COMMITTED") {

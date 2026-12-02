@@ -18,7 +18,6 @@ import {
   clamp,
   roundToTick,
   roundToOrderLot,
-  getOrderKey,
 } from "../utils/utils.js";
 import {
   midPrice,
@@ -44,6 +43,7 @@ import type { PendingOrder, AssetEpochCheckResult, BookSnapshot } from "../utils
 import { TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { makeQuoteSlot, planOrders } from "./orderPlanner.js";
 import { canTradeCurrentAsset, isCurrentEpochExpired } from "./tradingGuards.js";
+import { prepareOwnOrder, finishIntentSubmission, reconcileOwnOrderSnapshot } from "./ownOrders.js";
 import { applyPositionSnapshot } from "./inventory.js";
 import { reconcileAssetEpoch } from "./assetLifecycle.js";
 import { RUNTIME_ORDER_INTENTS as ORDER_INTENTS } from "./context.js";
@@ -227,7 +227,7 @@ export async function runAssetEpochCheck(wallet: Wallet): Promise<AssetEpochChec
   return result;
 }
 
-export async function refreshPrivateState(wallet: Wallet): Promise<void> {
+export async function refreshPrivateState(wallet: Wallet): Promise<bigint | null> {
   const epoch = STATE.epoch;
   logger.info(
     "=============refreshPrivateState:start",
@@ -236,6 +236,9 @@ export async function refreshPrivateState(wallet: Wallet): Promise<void> {
   );
 
   try {
+    const acknowledged = ORDER_INTENTS.getOutstanding().filter(
+      (intent) => intent.status === "accepted",
+    );
     const [pendingResp, balance, position] = await Promise.all([
       apiGetPending(wallet.address, epoch),
       apiGetBalance(),
@@ -243,54 +246,32 @@ export async function refreshPrivateState(wallet: Wallet): Promise<void> {
     ]);
 
     // Do not apply a snapshot for an epoch that changed while requests were pending.
-    if (STATE.epoch !== epoch) return;
+    if (
+      STATE.epoch !== epoch ||
+      position.epoch !== epoch ||
+      position.assetId !== BigInt(CFG.ASSET_ID)
+    )
+      return null;
 
-    applyPendingResponse(pendingResp);
+    const ordersApplied = reconcileOwnOrderSnapshot(pendingResp, acknowledged);
     STATE.accountBalance = protocolValueToSafeNumber(balance.balance, "account balance");
     STATE.baseBal = protocolValueToSafeNumber(
       balance.balance - balance.pending,
       "available base balance",
     );
-    applyPositionSnapshot(position);
+    if (position.bookSeqId == null) return null;
+    const positionApplied = applyPositionSnapshot(position);
     logger.info("trading state refreshed:", {
       pending: STATE.pending.size,
       baseBal: STATE.baseBal,
       invBase: STATE.invBase,
     });
+    if (!ordersApplied || !positionApplied) return null;
+    return pendingResp.seqId < position.bookSeqId ? pendingResp.seqId : position.bookSeqId;
   } catch (e: unknown) {
     logger.warn("private state refresh error:", errorMessage(e));
+    return null;
   }
-
-  logger.info("=============refreshPrivateState:end============================");
-}
-
-function applyPendingResponse(pendingResp: Awaited<ReturnType<typeof apiGetPending>>): void {
-  const next = new Map<string, PendingOrder>();
-  STATE.pendingBuys.clear();
-  STATE.pendingSells.clear();
-
-  for (const [orders, side] of [
-    [pendingResp.buys ?? [], "buy"],
-    [pendingResp.sells ?? [], "sell"],
-  ] as const) {
-    for (const o of orders) {
-      const order = {
-        id: String(o.id),
-        side,
-        price: Number(o.price),
-        size: Number(o.size),
-        time: Number(o.time),
-        account: o.account,
-        epoch: BigInt(pendingResp.epoch),
-      };
-      const orderKey = getOrderKey(order);
-      if (side === "buy") STATE.pendingBuys.set(orderKey, order);
-      else STATE.pendingSells.set(orderKey, order);
-      next.set(order.id, order);
-    }
-  }
-
-  STATE.pending = next;
 }
 
 export async function cancelQuotesForExpiredEpoch(wallet: Wallet): Promise<void> {
@@ -402,6 +383,7 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
   if (shouldPauseForFairValue(book)) return "paused";
 
   const batchEpoch = STATE.epoch;
+  const batchInventory = STATE.invBase;
   const {
     bookMid,
     refPrice,
@@ -486,6 +468,7 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
       return "paused";
     }
 
+    if (STATE.invBase !== batchInventory) return "reprice";
     const latest = calculateMakerQuotePrices(currentBook);
     if (
       quotePricesMoved(targetBidPrices, latest.calculatedTargets.bids) ||
@@ -552,7 +535,7 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
           replacementNonce: intent.replacementNonce!,
         },
         (orderHash) => {
-          intent.expectedOrderHash = orderHash;
+          prepareOwnOrder(intent, orderHash);
         },
       );
       handleCancelReplaceResponse(intent, response);
@@ -571,6 +554,8 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
           `size: ${instr.size}, side: ${instr.side}, error:`,
         errorMessage(e),
       );
+    } finally {
+      finishIntentSubmission(intent);
     }
   });
 
@@ -653,7 +638,7 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
           nonce: intent.nonce,
         },
         (orderHash) => {
-          intent.expectedOrderHash = orderHash;
+          prepareOwnOrder(intent, orderHash);
         },
       );
       handlePlaceOrderResponse(intent, response);
@@ -666,6 +651,8 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
         `failed to place order price: ${instr.price}, size: ${instr.size}, side: ${instr.side}, error:`,
         errorMessage(e),
       );
+    } finally {
+      finishIntentSubmission(intent);
     }
   });
 
@@ -799,7 +786,7 @@ export async function reconcilePlaceIntents(wallet: Wallet): Promise<void> {
           ...pending.sells.map((order) => order.id),
         ]),
       );
-      if (intent.epoch === STATE.epoch) applyPendingResponse(pending);
+      if (intent.epoch === STATE.epoch) reconcileOwnOrderSnapshot(pending);
     } catch (e: unknown) {
       logger.warn(`unable to reconcile passive orders for epoch ${epochKey}:`, errorMessage(e));
     }
@@ -809,7 +796,7 @@ export async function reconcilePlaceIntents(wallet: Wallet): Promise<void> {
     if (intent.kind !== "place") continue;
     const pending = pendingByEpoch.get(intent.epoch.toString());
     const requestIsPending = intent.requestHash != null && pending?.has(intent.requestHash);
-    if (intent.status === "accepted" || requestIsPending) {
+    if ((intent.status === "accepted" && !intent.expectedOrderHash) || requestIsPending) {
       ORDER_INTENTS.markCompleted(intent);
     }
   }
@@ -837,7 +824,7 @@ export async function reconcileCancelReplaceIntents(wallet: Wallet): Promise<voi
           ...pending.sells.map((order) => order.id),
         ]),
       );
-      if (intent.epoch === STATE.epoch) applyPendingResponse(pending);
+      if (intent.epoch === STATE.epoch) reconcileOwnOrderSnapshot(pending);
     } catch (e: unknown) {
       logger.warn(`unable to reconcile cancel-replaces for epoch ${epochKey}:`, errorMessage(e));
     }
@@ -846,7 +833,11 @@ export async function reconcileCancelReplaceIntents(wallet: Wallet): Promise<voi
   for (const intent of replacements) {
     if (intent.kind !== "cancel-replace") continue;
     const pending = pendingByEpoch.get(intent.epoch.toString());
-    if (pending && !pending.has(intent.targetOrderHash)) {
+    if (
+      pending &&
+      !pending.has(intent.targetOrderHash) &&
+      (!intent.expectedOrderHash || pending.has(intent.expectedOrderHash))
+    ) {
       ORDER_INTENTS.markCompleted(intent);
     }
   }
@@ -987,6 +978,7 @@ export async function runAggression(wallet: Wallet) {
     size: tradeQty,
     timeInForce: TimeInForce.IOC,
   });
+  if (!ORDER_INTENTS.canAttempt(intent)) return;
   try {
     ORDER_INTENTS.markAttempted(intent);
     const resp = await apiSendOrder(
@@ -1000,7 +992,7 @@ export async function runAggression(wallet: Wallet) {
         nonce: intent.nonce,
       },
       (orderHash) => {
-        intent.expectedOrderHash = orderHash;
+        prepareOwnOrder(intent, orderHash);
       },
     );
     handlePlaceOrderResponse(intent, resp);
@@ -1018,8 +1010,10 @@ export async function runAggression(wallet: Wallet) {
       "available base balance",
     );
   } catch (e: unknown) {
-    handleOrderExpiryError(intent, e);
+    if (!handleOrderExpiryError(intent, e)) ORDER_INTENTS.markUnknown(intent);
     logger.warn("aggression error:", errorMessage(e));
+  } finally {
+    finishIntentSubmission(intent);
   }
 
   logger.info("========================runAggression:end==========================");

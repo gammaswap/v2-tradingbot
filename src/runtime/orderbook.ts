@@ -22,7 +22,7 @@ export async function startOrderBookFeed(queue: RuntimeEventQueue): Promise<Orde
     },
     onResyncRequired: (assetId) => {
       logger.warn("orderbook websocket requires resync:", assetId);
-      queue.publish({ type: "market-resync", reason: `SDK resync for ${assetId}` });
+      queue.publish({ type: "market-disconnected" });
     },
     onError: (error) => logger.warn("orderbook subscription error:", error),
   });

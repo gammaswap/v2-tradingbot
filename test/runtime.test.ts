@@ -1,3 +1,5 @@
+import { RuntimeEventQueue } from "../src/runtime/events.js";
+import { createLocalOrderBookState, installBookSnapshot } from "../src/runtime/orderbookReducer.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ZeroHash } from "ethers";
 import { HttpResponseError } from "@gammaswap/v2-exchange-sdk";
@@ -25,6 +27,7 @@ vi.mock("../src/api/api.js", () => ({
   apiCancelReplaceOrder,
 }));
 
+const { runMarketDataLoop } = await import("../src/runtime/marketData.js");
 const { STATE } = await import("../src/runtime/state.js");
 const {
   cancelAllOrders,
@@ -32,6 +35,7 @@ const {
   cancelQuotesWhileStale,
   cancelQuotesForExpiredEpoch,
   reconcileOrderIntents,
+  refreshPrivateState,
   runAssetEpochCheck,
   runAggression,
   runQuoteMaintenance,
@@ -562,7 +566,7 @@ describe("active quote batches", () => {
       // Complete the last request first.
       responses[count - 1].resolve(kind === "place" ? accepted : replaced);
       await vi.advanceTimersByTimeAsync(0);
-      expect(intents[count - 1].status).toBe("completed");
+      expect(intents[count - 1].status).toBe("accepted");
       expect(intents[count - 1].requestHash).toBe(
         kind === "place" ? "0xaccepted" : "0xreplacement",
       );
@@ -574,10 +578,167 @@ describe("active quote batches", () => {
       }
       expect(await batch).toBe("reprice");
       expect(kind === "place" ? apiCancelReplaceOrder : apiSendOrder).not.toHaveBeenCalled();
-      expect(intents.every((intent) => intent.status === "completed")).toBe(true);
-      expect(botContext.orderIntents.getOutstanding()).toEqual([]);
+      expect(intents.every((intent) => intent.status === "accepted")).toBe(true);
+      expect(botContext.orderIntents.getOutstanding()).toEqual(intents);
     },
   );
+
+  it.each(["maker", "replacement", "IOC"])(
+    "applies a %s fill while its POST is in flight",
+    async (kind) => {
+      const state = botContext.state;
+      if (kind === "replacement") addPendingBuy("old", 300_000);
+      if (kind === "IOC") {
+        Object.assign(botContext.config, {
+          IS_TAKER: true,
+          WIPE_LEVELS: 1,
+          AGGRESSION_MODEL: "edge",
+        });
+        state.book!.asks = [{ price: 400_000, size: 2_000_000, orderCount: 1, orders: [] }];
+        apiGetBalance.mockResolvedValue({ balance: 1_000_000_000n, pending: 0n });
+      }
+      state.inventorySeq = { epoch: 4n, seqId: 1n };
+      const localBook = createLocalOrderBookState(123n);
+      installBookSnapshot(localBook, state.book!);
+      const market = new RuntimeEventQueue();
+      const trading = new RuntimeEventQueue();
+      const controller = new AbortController();
+      const marketTask = runWithBotContext(botContext, () =>
+        runMarketDataLoop(
+          {
+            localBook,
+            bookReady: true,
+            privateStream: {
+              seqId: 1n,
+              buffered: [],
+              requiredSnapshotSeq: 0n,
+              disconnected: false,
+            },
+          },
+          market,
+          trading,
+          controller.signal,
+        ),
+      );
+      const post = deferred<typeof accepted>();
+      const submit = kind === "replacement" ? apiCancelReplaceOrder : apiSendOrder;
+      submit.mockImplementationOnce((_wallet, _input, onPrepared) => {
+        onPrepared("mine");
+        return post.promise;
+      });
+      const batch =
+        kind === "IOC" ? runWithBotContext(botContext, () => runAggression(wallet)) : runBatch();
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        const tracked = state.ownOrders.orders.get("mine")!;
+        const intent = botContext.orderIntents
+          .getOutstanding()
+          .find((i) => i.expectedOrderHash === "mine")!;
+        expect(tracked.status).toBe("submitted");
+        const data = {
+          orderId: "mine",
+          assetId: 123n,
+          epoch: 4n,
+          price: BigInt(tracked.order.price),
+          size: BigInt(tracked.order.size),
+          side: tracked.order.side,
+          arrivalTime: 1n,
+          tif: kind === "IOC" ? "IOC" : "ALO",
+          type: "LIMIT",
+        };
+        const original = tracked.order.size;
+        market.publish({
+          type: "market",
+          update: { type: "order", assetId: 123n, epoch: 4n, seqId: 2n, data },
+        });
+        for (const [seqId, fill] of [
+          [3n, 250_000n],
+          [4n, data.size - 250_000n],
+        ]) {
+          const update = {
+            type: "trade" as const,
+            assetId: 123n,
+            epoch: 4n,
+            seqId,
+            data: { ...data, id: seqId, fillPrice: data.price, fill },
+          };
+          market.publish({ type: "market", update });
+          market.publish({ type: "market", update });
+          await vi.advanceTimersByTimeAsync(0);
+          if (seqId === 3n) expect(state.pending.get("mine")?.size).toBe(original - 250_000);
+        }
+        expect(intent.status).toBe("completed");
+        expect(state.pending.has("mine")).toBe(false);
+        expect(tracked.status).toBe("filled");
+        expect(tracked.submissionPending).toBe(true);
+        expect(state.invBase).toBe(tracked.order.side === "buy" ? original : -original);
+        expect(trading.drain()).toContainEqual({
+          type: "own-order-changed",
+          trade: true,
+          epoch: 4n,
+        });
+        post.reject(new Error("late timeout"));
+        await batch;
+        expect(tracked.submissionPending).toBe(false);
+        expect(intent.status).toBe("completed");
+        expect(state.inventorySeq?.seqId).toBe(4n);
+      } finally {
+        post.resolve(accepted);
+        controller.abort();
+        market.wake();
+        await Promise.all([marketTask, batch]);
+      }
+    },
+  );
+
+  it("does not complete a submission from an empty snapshot requested before its HTTP acknowledgement", async () => {
+    const state = botContext.state;
+    const post = deferred<typeof accepted>();
+    apiSendOrder.mockImplementationOnce((_wallet, _input, onPrepared) => {
+      onPrepared("in-flight");
+      return post.promise;
+    });
+    const batch = runBatch();
+    await vi.advanceTimersByTimeAsync(0);
+    const intent = botContext.orderIntents
+      .getOutstanding()
+      .find((i) => i.expectedOrderHash === "in-flight")!;
+    const pending = deferred<{
+      assetId: bigint;
+      epoch: bigint;
+      seqId: bigint;
+      buys: PendingOrder[];
+      sells: PendingOrder[];
+    }>();
+    apiGetPending.mockReturnValueOnce(pending.promise);
+    apiGetBalance.mockResolvedValue({ balance: 1_000_000_000n, pending: 0n });
+    apiGetPosition.mockResolvedValue({
+      assetId: 123n,
+      epoch: 4n,
+      bookSeqId: 1n,
+      size: 0n,
+      side: false,
+    });
+    const refresh = runWithBotContext(botContext, () => refreshPrivateState(wallet));
+    post.resolve(accepted);
+    await batch;
+    pending.resolve({ assetId: 123n, epoch: 4n, seqId: 1n, buys: [], sells: [] });
+    expect(await refresh).toBe(1n);
+    expect(intent.status).toBe("accepted");
+    expect(state.ownOrders.orders.get("in-flight")?.status).toBe("submitted");
+
+    const resting = { ...state.ownOrders.orders.get("in-flight")!.order, time: 7 };
+    apiGetPending.mockResolvedValueOnce({
+      assetId: 123n,
+      epoch: 4n,
+      seqId: 2n,
+      buys: [resting],
+      sells: [],
+    });
+    await runWithBotContext(botContext, () => refreshPrivateState(wallet));
+    expect(state.pending.get(resting.id)).toMatchObject({ size: resting.size, time: 7 });
+    expect(intent.status).toBe("completed");
+  });
 
   it("stops remaining batch phases after an explicit replacement expiry rejection", async () => {
     addPendingBuy("old-buy", 300_000);
@@ -713,7 +874,7 @@ describe("active quote batches", () => {
       second.resolve({ data: { status: "CANCELLED" } });
       await vi.advanceTimersByTimeAsync(0);
 
-      expect(intents[1].status).toBe("completed");
+      expect(intents[1].status).toBe("accepted");
       expect(intents[0].status).toBe("attempted");
       expect(apiGetPending).toHaveBeenCalledTimes(1);
 

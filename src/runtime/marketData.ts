@@ -1,3 +1,5 @@
+import type { WebSocketMarketUpdate } from "@gammaswap/v2-exchange-sdk";
+import { processOwnMarketUpdate } from "./ownOrders.js";
 import { apiGetBook } from "../api/api.js";
 import { RUNTIME_STATE as STATE } from "./context.js";
 import { RuntimeEventQueue } from "./events.js";
@@ -17,7 +19,65 @@ const logger = new Logger("marketData");
 type MarketContext = {
   localBook: LocalOrderBookState;
   bookReady: boolean;
+  privateStream: PrivateStream;
 };
+
+export type PrivateStream = {
+  disconnected: boolean;
+  requiredSnapshotSeq: bigint;
+  seqId: bigint | null;
+  buffered: WebSocketMarketUpdate[];
+};
+
+function publishOwnUpdate(update: WebSocketMarketUpdate, trading: RuntimeEventQueue): boolean {
+  const effect = processOwnMarketUpdate(update);
+  if (effect === "changed") {
+    trading.publish({
+      type: "own-order-changed",
+      epoch: update.epoch,
+      trade: update.type === "trade",
+    });
+  }
+  return effect !== "recover";
+}
+
+/** Bridge independently tagged HTTP snapshots to the live stream before enabling placements. */
+export function recoverPrivateStream(
+  context: MarketContext,
+  baseline: bigint,
+  trading: RuntimeEventQueue,
+): boolean {
+  const { privateStream: stream, localBook: book } = context;
+  if (book.closed || book.needsResync || book.epoch !== STATE.epoch || book.seqId == null)
+    return false;
+  if (stream.disconnected || baseline < stream.requiredSnapshotSeq) return false;
+  let seq = baseline;
+  for (const update of stream.buffered) {
+    if (update.epoch !== book.epoch) continue;
+    if (update.seqId > seq + 1n) return false;
+    // At startup a newer pending snapshot can omit an order filled since the
+    // position snapshot. Without its hash we need a position covering that fill.
+    if (
+      update.type === "trade" &&
+      update.data.id !== 0n &&
+      STATE.inventorySeq?.epoch === update.epoch &&
+      update.seqId > STATE.inventorySeq.seqId &&
+      STATE.ownOrders.seqId != null &&
+      update.seqId <= STATE.ownOrders.seqId &&
+      !STATE.ownOrders.orders.has(update.data.orderId)
+    )
+      return false;
+    if (!publishOwnUpdate(update, trading)) {
+      stream.requiredSnapshotSeq = update.seqId;
+      return false;
+    }
+    if (update.seqId > seq) seq = update.seqId;
+  }
+  if (seq < book.seqId) return false;
+  stream.seqId = seq;
+  stream.buffered = [];
+  return true;
+}
 
 function publishLocalBook(book: LocalOrderBookState): void {
   STATE.book = buildBookSnapshot(book);
@@ -80,6 +140,8 @@ export async function runMarketDataLoop(
   let lastStreamSeq: bigint | null = null;
 
   const invalidate = (reason: string, notify: boolean) => {
+    context.privateStream.seqId = null;
+    context.privateStream.buffered = [];
     book.buffered = [];
     book.resyncVersion += 1;
     book.needsResync = true;
@@ -99,15 +161,17 @@ export async function runMarketDataLoop(
         trading.publish(event);
         continue;
       }
-      if (event.type === "market-resync") {
+      if (event.type === "market-disconnected" || event.type === "market-resync") {
+        if (event.type === "market-disconnected") context.privateStream.disconnected = true;
         lastStreamSeq = null;
-        invalidate(event.reason, !book.needsResync);
+        invalidate(event.type === "market-resync" ? event.reason : "orderbook disconnected", true);
         continue;
       }
       if (event.type !== "market") continue;
 
       if (book.epoch !== STATE.epoch) {
         invalidate("asset epoch changed", !book.needsResync);
+        context.privateStream.requiredSnapshotSeq = 0n;
         book.epoch = STATE.epoch;
         book.seqId = null;
         book.closed = false;
@@ -117,9 +181,15 @@ export async function runMarketDataLoop(
 
       const update = event.update;
       if (update.assetId !== book.assetId || update.epoch !== STATE.epoch) continue;
+      if (context.privateStream.disconnected) {
+        context.privateStream.disconnected = false;
+        invalidate("orderbook subscription resumed", true);
+      }
       if (book.closed) continue;
 
       if (update.type === "resolution") {
+        context.privateStream.seqId = null;
+        context.privateStream.buffered = [];
         applyMarketUpdate(book, update);
         STATE.resolvedEpoch = update.epoch;
         context.bookReady = false;
@@ -134,19 +204,21 @@ export async function runMarketDataLoop(
       }
       lastStreamSeq = update.seqId;
 
+      const stream = context.privateStream;
+      if (stream.seqId != null && update.seqId > stream.seqId + 1n) {
+        invalidate("private order stream sequence gap", true);
+      }
+
       // An installed snapshot may already include queued updates.
-      if (
+      const coveredByBook =
         !book.needsResync &&
         update.assetId === book.assetId &&
         update.epoch === book.epoch &&
         book.seqId !== null &&
-        update.seqId <= book.seqId
-      ) {
-        continue;
-      }
+        update.seqId <= book.seqId;
 
       const wasSynchronized = !book.needsResync;
-      const result = applyMarketUpdate(book, update);
+      const result = coveredByBook ? "duplicate" : applyMarketUpdate(book, update);
 
       if (result === "buffered" || result === "invalid") {
         if (wasSynchronized) {
@@ -158,6 +230,19 @@ export async function runMarketDataLoop(
         if (update.type === "trade") {
           trading.publish({ type: "market-trade", update });
         }
+      }
+
+      if (stream.seqId != null && update.seqId > stream.seqId) {
+        if (publishOwnUpdate(update, trading)) stream.seqId = update.seqId;
+        else {
+          stream.requiredSnapshotSeq = update.seqId;
+          invalidate("own fill requires private snapshots", true);
+        }
+      }
+      if (stream.seqId == null) {
+        // A fresh snapshot must cover discarded events if recovery takes too long.
+        if (stream.buffered.length >= 4096) stream.buffered = [];
+        stream.buffered.push(update);
       }
     }
 

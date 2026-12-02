@@ -1,3 +1,4 @@
+import { registerOwnOrder, reconcileOwnOrderSnapshot } from "../src/runtime/ownOrders.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RuntimeEventQueue } from "../src/runtime/events.js";
 import {
@@ -27,7 +28,8 @@ vi.mock("../src/runtime/loops.js", () => ({
 }));
 
 const { runCoordinatorStep } = await import("../src/runtime/coordinator.js");
-const { resyncBook, runMarketDataLoop } = await import("../src/runtime/marketData.js");
+const { resyncBook, runMarketDataLoop, recoverPrivateStream } =
+  await import("../src/runtime/marketData.js");
 const { STATE } = await import("../src/runtime/state.js");
 const { RUNTIME_CFG } = await import("../src/runtime/context.js");
 
@@ -48,6 +50,9 @@ function asset(isResolved = false): Asset {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(1_700_000_000_000);
+  // @ts-ignore
+  RUNTIME_CFG.ASSET_ID = "1";
+  STATE.ownOrders = createInitialState().ownOrders;
   STATE.asset = asset();
   STATE.epoch = 1n;
   // @ts-ignore
@@ -87,6 +92,12 @@ function context() {
     wallet: {} as never,
     queue: new RuntimeEventQueue(),
     localBook,
+    privateStream: {
+      seqId: 10n as bigint | null,
+      disconnected: false,
+      requiredSnapshotSeq: 0n,
+      buffered: [] as import("@gammaswap/v2-exchange-sdk").WebSocketMarketUpdate[],
+    },
     nextEpochCheck: 2_000_000_000_000,
     nextQuote: 0,
     nextAggression: 2_000_000_000_000,
@@ -305,7 +316,7 @@ describe("coordinator step", () => {
     const stepContext = context();
     STATE.invBase = 10_000_000;
     STATE.inventorySeq = scenario.cursor == null ? null : { epoch: 1n, seqId: scenario.cursor };
-    STATE.pending.set("own-order", {
+    registerOwnOrder({
       id: "own-order",
       side: scenario.side as "buy" | "sell",
       price: 400_000,
@@ -316,7 +327,7 @@ describe("coordinator step", () => {
     });
 
     const event = {
-      type: "market-trade",
+      type: "market",
       update: {
         type: "trade",
         assetId: 1n,
@@ -330,16 +341,28 @@ describe("coordinator step", () => {
         },
       },
     } as any;
-    stepContext.queue.publish(event);
-    stepContext.queue.publish(event);
-
-    refreshPrivateState.mockImplementationOnce(async () => {
+    // The public snapshot already includes this trade.
+    stepContext.localBook.seqId = 11n;
+    const market = new RuntimeEventQueue();
+    const controller = new AbortController();
+    const task = runMarketDataLoop(stepContext, market, stepContext.queue, controller.signal);
+    try {
+      market.publish(event);
+      market.publish(event);
+      await vi.advanceTimersByTimeAsync(0);
       expect(STATE.invBase).toBe(scenario.expected);
       expect(STATE.inventorySeq?.seqId).toBe(scenario.expectedSeq);
-    });
-
-    await runCoordinatorStep(stepContext);
-    expect(refreshPrivateState).toHaveBeenCalled();
+      expect(STATE.pending.get("own-order")?.size).toBe(8_000_000);
+      if (scenario.id === undefined || scenario.cursor === null)
+        expect(stepContext.privateStream.seqId).toBeNull();
+      await runCoordinatorStep(stepContext);
+      expect(refreshPrivateState).toHaveBeenCalled();
+      expect(STATE.invBase).toBe(scenario.expected);
+    } finally {
+      controller.abort();
+      market.wake();
+      await task;
+    }
   });
 
   it("forces an immediate epoch check on a resolution notification", async () => {
@@ -447,6 +470,113 @@ describe("market-data snapshot recovery", () => {
       },
     } as any;
   }
+
+  it.each([true, false])(
+    "replays a fill across different snapshot boundaries (position behind=%s)",
+    (positionBehind) => {
+      const ctx = context();
+      ctx.localBook.seqId = 105n;
+      ctx.privateStream.seqId = null;
+      const data = { ...order(103n).update.data, orderId: "mine" };
+      registerOwnOrder({
+        id: "mine",
+        epoch: 1n,
+        side: "buy",
+        price: 400_000,
+        size: 1_000_000,
+        time: 1,
+        account: "me",
+      });
+      const orderSeq = positionBehind ? 105n : 102n;
+      reconcileOwnOrderSnapshot({
+        assetId: 1n,
+        epoch: 1n,
+        seqId: orderSeq,
+        ts: 0n,
+        buys: [
+          {
+            id: "mine",
+            epoch: 1n,
+            side: "buy",
+            price: 400_000,
+            size: positionBehind ? 750_000 : 1_000_000,
+            time: 1,
+            account: "me",
+          },
+        ],
+        sells: [],
+      });
+      STATE.inventorySeq = { epoch: 1n, seqId: positionBehind ? 102n : 105n };
+      STATE.invBase = positionBehind ? 0 : 250_000;
+      const trade = {
+        type: "trade" as const,
+        assetId: 1n,
+        epoch: 1n,
+        seqId: 104n,
+        data: { ...data, id: 1n, fill: 250_000n },
+      };
+      ctx.privateStream.buffered.push(order(103n).update, trade, trade, order(105n).update);
+      expect(recoverPrivateStream(ctx, 102n, ctx.queue)).toBe(true);
+      expect(STATE.invBase).toBe(250_000);
+      expect(STATE.pending.get("mine")?.size).toBe(750_000);
+      expect(ctx.privateStream.seqId).toBe(105n);
+    },
+  );
+
+  it("requires the position to cover a fill whose ownership was lost before startup", () => {
+    const ctx = context();
+    ctx.privateStream.seqId = null;
+    ctx.localBook.seqId = 11n;
+    STATE.inventorySeq = { epoch: 1n, seqId: 10n };
+    reconcileOwnOrderSnapshot({ assetId: 1n, epoch: 1n, seqId: 11n, ts: 0n, buys: [], sells: [] });
+    ctx.privateStream.buffered.push({
+      ...order(11n).update,
+      type: "trade",
+      data: { ...order(11n).update.data, id: 1n, fill: 100_000n },
+    });
+    expect(recoverPrivateStream(ctx, 10n, ctx.queue)).toBe(false);
+    STATE.inventorySeq.seqId = 11n;
+    expect(recoverPrivateStream(ctx, 11n, ctx.queue)).toBe(true);
+  });
+
+  it("pauses placements until snapshots cover a gap after reconnect", async () => {
+    const ctx = context();
+    const market = new RuntimeEventQueue();
+    const controller = new AbortController();
+    const task = runMarketDataLoop(ctx, market, ctx.queue, controller.signal);
+    try {
+      market.publish({ type: "market-disconnected" });
+      await vi.advanceTimersByTimeAsync(0);
+      await runCoordinatorStep(ctx);
+      expect(refreshPrivateState).not.toHaveBeenCalled();
+      expect(runQuoteMaintenance).not.toHaveBeenCalled();
+      market.publish(order(15n));
+      await vi.advanceTimersByTimeAsync(0);
+      apiGetBook.mockResolvedValue({
+        assetId: 1n,
+        epoch: 1n,
+        seqId: 15n,
+        ts: 0n,
+        bids: [],
+        asks: [],
+      });
+      refreshPrivateState.mockResolvedValueOnce(12n);
+      await runCoordinatorStep(ctx);
+      expect(ctx.privateStream.seqId).toBeNull();
+      expect(runQuoteMaintenance).not.toHaveBeenCalled();
+      refreshPrivateState.mockResolvedValueOnce(14n);
+      ctx.nextQuote = 0;
+      const step = runCoordinatorStep(ctx);
+      await vi.advanceTimersByTimeAsync(0);
+      await step;
+      expect(ctx.privateStream.seqId).toBe(15n);
+      expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+    } finally {
+      controller.abort();
+      market.wake();
+      await task;
+    }
+  });
 
   it("keeps a resolution terminal through an in-flight snapshot and retirement reset", async () => {
     const stepContext = context();

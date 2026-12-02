@@ -2,7 +2,12 @@ import type { WebSocketMarketUpdate } from "@gammaswap/v2-exchange-sdk";
 import type { ApiPendingResponse, PendingOrder } from "../utils/types.js";
 import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
 import { getOrderKey } from "../utils/utils.js";
-import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE } from "./context.js";
+import type { TrackedOrderIntent } from "./orderIntent.js";
+import {
+  RUNTIME_ORDER_INTENTS as INTENTS,
+  RUNTIME_CFG as CFG,
+  RUNTIME_STATE as STATE,
+} from "./context.js";
 
 export type TrackedOwnOrder = {
   order: PendingOrder;
@@ -78,6 +83,20 @@ export function registerOwnOrder(order: PendingOrder): TrackedOwnOrder | null {
   return tracked;
 }
 
+export function prepareOwnOrder(intent: TrackedOrderIntent, hash: string): void {
+  if (intent.kind === "cancel") return;
+  intent.expectedOrderHash = hash;
+  registerOwnOrder({
+    id: hash,
+    epoch: intent.epoch,
+    account: STATE.account,
+    side: intent.side,
+    price: intent.price,
+    size: intent.size,
+    time: Date.now(),
+  });
+}
+
 /** HTTP completion releases retention; it does not overwrite WebSocket order state. */
 export function finishOwnOrderSubmission(orderId: string, rejected = false): void {
   const tracking = STATE.ownOrders;
@@ -86,6 +105,17 @@ export function finishOwnOrderSubmission(orderId: string, rejected = false): voi
   if (!tracked) return;
   tracked.submissionPending = false;
   if (rejected && tracked.status === "submitted") tracking.orders.delete(orderId);
+}
+
+export function finishIntentSubmission(intent: TrackedOrderIntent): void {
+  if (intent.epoch !== STATE.epoch || !intent.expectedOrderHash) return;
+  const rejected =
+    intent.outcome === "order-rejected" ||
+    intent.outcome === "replacement-failed" ||
+    intent.outcome === "cancel-succeeded-replacement-failed" ||
+    intent.outcome === "cancel-not-committed" ||
+    intent.outcome === "cancel-already-completed";
+  finishOwnOrderSubmission(intent.expectedOrderHash, rejected);
 }
 
 /**
@@ -152,7 +182,10 @@ export function applyOwnOrderUpdate(update: WebSocketMarketUpdate): OwnOrderUpda
 }
 
 /** Reconcile order quantities without allowing an older snapshot to undo newer events. */
-export function reconcileOwnOrderSnapshot(snapshot: ApiPendingResponse): boolean {
+export function reconcileOwnOrderSnapshot(
+  snapshot: ApiPendingResponse,
+  acknowledged: TrackedOrderIntent[] = [],
+): boolean {
   if (snapshot.assetId !== BigInt(CFG.ASSET_ID) || snapshot.epoch !== STATE.epoch) {
     return false;
   }
@@ -183,6 +216,25 @@ export function reconcileOwnOrderSnapshot(snapshot: ApiPendingResponse): boolean
     }
   }
 
+  const acceptedBeforeSnapshot = new Set(acknowledged);
+  for (const intent of INTENTS.getOutstanding()) {
+    const hash = intent.expectedOrderHash;
+    if (intent.epoch !== snapshot.epoch || !hash) continue;
+    if (!present.has(hash)) {
+      // A request still in flight when the snapshot began may yet reach the exchange.
+      if (!acceptedBeforeSnapshot.has(intent)) continue;
+      const tracked = tracking.orders.get(hash);
+      if (tracked?.status === "submitted") {
+        tracked.status = "closed";
+        tracked.order = { ...tracked.order, size: 0 };
+        tracked.seqId = snapshot.seqId;
+      }
+    }
+    INTENTS.markCompleted(
+      intent,
+      intent.kind === "cancel-replace" ? "cancel-replace-succeeded" : "order-accepted",
+    );
+  }
   for (const [id, tracked] of tracking.orders) {
     if (present.has(id)) continue;
     if (tracked.status === "open") {
@@ -206,4 +258,58 @@ export function reconcileOwnOrderSnapshot(snapshot: ApiPendingResponse): boolean
   }
   tracking.seqId = snapshot.seqId;
   return true;
+}
+
+/** Apply order and economic effects independently, since their snapshots can differ. */
+export function processOwnMarketUpdate(
+  update: WebSocketMarketUpdate,
+): "ignored" | "changed" | "recover" {
+  const result = applyOwnOrderUpdate(update);
+  if (!result) return "ignored";
+  const { order: tracked } = result;
+  let changed = result.changed;
+  const cursor = STATE.inventorySeq;
+  if (
+    result.needsReconciliation &&
+    (update.type !== "trade" ||
+      update.data.id != null ||
+      !cursor ||
+      cursor.epoch !== update.epoch ||
+      update.seqId > cursor.seqId)
+  )
+    return "recover";
+  if (update.type === "trade" && update.data.id != null && update.data.id > 0n) {
+    if (!cursor || cursor.epoch !== update.epoch) return "recover";
+    if (update.seqId > cursor.seqId) {
+      const delta = tracked.order.side === "buy" ? update.data.fill : -update.data.fill;
+      STATE.invBase = protocolValueToSafeNumber(
+        BigInt(STATE.invBase) + delta,
+        "inventory after fill",
+      );
+      STATE.inventorySeq = { epoch: update.epoch, seqId: update.seqId };
+      STATE.lastTradeTime = Date.now();
+      changed = true;
+    }
+  }
+  for (const intent of INTENTS.getOutstanding()) {
+    if (intent.epoch !== update.epoch) continue;
+    if (intent.expectedOrderHash === tracked.order.id && tracked.status !== "submitted") {
+      if (intent.kind === "cancel-replace")
+        INTENTS.markCompleted(intent, "cancel-replace-succeeded");
+      else if (tracked.status === "filled") INTENTS.markCompleted(intent, "order-filled");
+      else if (tracked.status === "cancelled") INTENTS.markCompleted(intent, "order-cancelled");
+      else
+        INTENTS.markCompleted(
+          intent,
+          update.type === "trade" ? "order-partially-filled" : "order-accepted",
+        );
+    } else if (
+      intent.kind === "cancel" &&
+      intent.targetOrderHash === tracked.order.id &&
+      isClosed(tracked)
+    ) {
+      INTENTS.markCompleted(intent, "cancel-already-completed");
+    }
+  }
+  return changed ? "changed" : "ignored";
 }

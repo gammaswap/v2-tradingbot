@@ -1,4 +1,3 @@
-import type { WebSocketTradeUpdate } from "@gammaswap/v2-exchange-sdk";
 import type { Wallet } from "ethers";
 import {
   RUNTIME_CFG as CFG,
@@ -15,7 +14,12 @@ import {
   runQuoteMaintenance,
 } from "./loops.js";
 import { RuntimeEventQueue, type RuntimeEvent } from "./events.js";
-import { resyncBook, runMarketDataLoop } from "./marketData.js";
+import {
+  recoverPrivateStream,
+  resyncBook,
+  runMarketDataLoop,
+  type PrivateStream,
+} from "./marketData.js";
 import { hasFreshFairValue, shouldPauseForFairValue } from "./strategy.js";
 import { canTradeCurrentAsset, isCurrentEpochExpired } from "./tradingGuards.js";
 import {
@@ -24,7 +28,6 @@ import {
   type LocalOrderBookState,
 } from "./orderbookReducer.js";
 import { errorMessage, jitter, nowMs } from "../utils/utils.js";
-import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
 import { Logger } from "../utils/logger.js";
 
 const logger = new Logger("coordinator");
@@ -35,6 +38,7 @@ export type CoordinatorStepContext = {
   wallet: Wallet;
   queue: RuntimeEventQueue;
   localBook: LocalOrderBookState;
+  privateStream: PrivateStream;
   nextEpochCheck: number;
   nextQuote: number;
   nextAggression: number;
@@ -66,6 +70,7 @@ async function runCoordinatorLoop(
     wallet,
     queue: tradingQueue,
     localBook: createLocalOrderBookState(BigInt(CFG.ASSET_ID)),
+    privateStream: { seqId: null, buffered: [], disconnected: false, requiredSnapshotSeq: 0n },
     nextEpochCheck: 0,
     nextQuote: 0,
     nextAggression: 0,
@@ -101,10 +106,8 @@ async function runCoordinatorLoop(
       if (marketFailure) throw marketFailure;
       return;
     }
-    if (!ready) throw new Error("unable to initialize the local orderbook");
-
-    context.bookReady = !context.localBook.needsResync && !context.localBook.closed;
-    await refreshPrivateState(wallet);
+    context.bookReady = ready && !context.localBook.needsResync && !context.localBook.closed;
+    await refreshCoordinatorState(context);
     context.nextEpochCheck = nowMs();
     context.nextQuote = nowMs();
     context.nextAggression = nowMs() + jitter(CFG.AGGRESS_MS, CFG.AGGRESS_JITTER_MS);
@@ -117,6 +120,22 @@ async function runCoordinatorLoop(
     stop();
     await marketTask;
     signal?.removeEventListener("abort", stop);
+  }
+}
+
+async function refreshCoordinatorState(context: CoordinatorStepContext): Promise<void> {
+  const { localBook, privateStream } = context;
+  const version = localBook.resyncVersion;
+  const epoch = STATE.epoch;
+  const baseline = await refreshPrivateState(context.wallet);
+  if (
+    baseline != null &&
+    privateStream.seqId == null &&
+    version === localBook.resyncVersion &&
+    epoch === STATE.epoch &&
+    !context.signal?.aborted
+  ) {
+    recoverPrivateStream(context, baseline, context.queue);
   }
 }
 
@@ -143,12 +162,17 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   }
   let bookReady = context.bookReady && !localBook.needsResync;
 
-  if (actions.needsResync && localBook.needsResync) {
+  if (!context.privateStream.disconnected && actions.needsResync && localBook.needsResync) {
     bookReady = await resyncBook(localBook, context.signal);
   }
 
-  if (actions.needsResync || actions.ownTradeOccurred) {
-    await refreshPrivateState(wallet);
+  if (
+    !context.privateStream.disconnected &&
+    (actions.needsResync ||
+      actions.ownTradeOccurred ||
+      (context.privateStream.seqId == null && !localBook.closed))
+  ) {
+    await refreshCoordinatorState(context);
   }
 
   const now = nowMs();
@@ -167,9 +191,14 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
         closeOrderBook(localBook);
       }
       if (epochStatus.changed || STATE.epoch !== epochBefore || newlyResolved) {
+        context.privateStream.seqId = null;
+        if (localBook.epoch !== STATE.epoch) context.privateStream.requiredSnapshotSeq = 0n;
+        context.privateStream.buffered = context.privateStream.buffered.filter(
+          (update) => update.epoch === STATE.epoch,
+        );
         context.bookReady = false;
         bookReady = await resyncBook(localBook, context.signal);
-        await refreshPrivateState(wallet);
+        await refreshCoordinatorState(context);
       }
     } catch (error: unknown) {
       context.assetReady = false;
@@ -184,6 +213,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   const tradingEnabled =
     !context.signal?.aborted &&
     context.bookReady &&
+    context.privateStream.seqId != null &&
     context.assetReady &&
     canTradeCurrentAsset(STATE);
 
@@ -204,14 +234,14 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     if (result === "paused" && shouldPauseForFairValue(STATE.book)) {
       await cancelQuotesWhileStale(wallet);
     }
-    await refreshPrivateState(wallet);
+    await refreshCoordinatorState(context);
     context.nextQuote =
       result === "reprice" ? nowMs() : now + jitter(CFG.QUOTE_LOOP_MS, CFG.QUOTE_JITTER_MS);
   }
 
   if (tradingEnabled && CFG.IS_TAKER && now >= context.nextAggression) {
     await runAggression(wallet);
-    await refreshPrivateState(wallet);
+    await refreshCoordinatorState(context);
     context.nextAggression = now + jitter(CFG.AGGRESS_MS, CFG.AGGRESS_JITTER_MS);
   }
 }
@@ -246,42 +276,11 @@ function processEvents(
       event.update.epoch === STATE.epoch
     ) {
       tradeOccurred = true;
-      ownTradeOccurred = applyTradeHint(event.update) || ownTradeOccurred;
+    } else if (event.type === "own-order-changed" && event.epoch === STATE.epoch) {
+      tradeOccurred = true;
+      ownTradeOccurred ||= event.trade;
     }
   }
 
   return { needsResync, tradeOccurred, ownTradeOccurred, oracleChanged, resolved };
-}
-
-function applyTradeHint(update: WebSocketTradeUpdate): boolean {
-  const order = STATE.pending.get(update.data.orderId);
-  if (!order) return false;
-
-  const fill = protocolValueToSafeNumber(update.data.fill, "trade fill");
-  if (fill <= 0) return false;
-
-  // Zero journal IDs include self-trade prevention; older servers may omit
-  // the ID entirely. Both require reconciliation without an assumed fill.
-  if (update.data.id == null || update.data.id === 0n) return true;
-
-  STATE.lastTradeTime = nowMs();
-  const cursor = STATE.inventorySeq;
-  const closed =
-    STATE.resolvedEpoch === update.epoch ||
-    (STATE.asset?.epoch === update.epoch && STATE.asset.isResolved);
-  if (closed || !cursor || cursor.epoch !== update.epoch || update.seqId <= cursor.seqId) {
-    return true;
-  }
-
-  STATE.invBase += order.side === "buy" ? fill : -fill;
-  STATE.inventorySeq = { epoch: update.epoch, seqId: update.seqId };
-  logger.info("order execution hint", {
-    orderId: update.data.orderId,
-    journalId: update.data.id.toString(),
-    side: order.side,
-    fill,
-    fillPrice: update.data.fillPrice.toString(),
-    seqId: update.seqId.toString(),
-  });
-  return true;
 }
