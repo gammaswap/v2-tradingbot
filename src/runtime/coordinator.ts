@@ -33,6 +33,7 @@ import { Logger } from "../utils/logger.js";
 const logger = new Logger("coordinator");
 
 const EPOCH_CHECK_MS = 1_000;
+const PRIVATE_REFRESH_MS = 5_000;
 
 export type CoordinatorStepContext = {
   wallet: Wallet;
@@ -40,6 +41,7 @@ export type CoordinatorStepContext = {
   localBook: LocalOrderBookState;
   privateStream: PrivateStream;
   nextEpochCheck: number;
+  nextPrivateRefresh: number;
   nextQuote: number;
   nextAggression: number;
   bookReady: boolean;
@@ -72,6 +74,7 @@ async function runCoordinatorLoop(
     localBook: createLocalOrderBookState(BigInt(CFG.ASSET_ID)),
     privateStream: { seqId: null, buffered: [], disconnected: false, requiredSnapshotSeq: 0n },
     nextEpochCheck: 0,
+    nextPrivateRefresh: 0,
     nextQuote: 0,
     nextAggression: 0,
     bookReady: false,
@@ -128,6 +131,7 @@ async function refreshCoordinatorState(context: CoordinatorStepContext): Promise
   const version = localBook.resyncVersion;
   const epoch = STATE.epoch;
   const baseline = await refreshPrivateState(context.wallet);
+  context.nextPrivateRefresh = nowMs() + PRIVATE_REFRESH_MS;
   if (
     baseline != null &&
     privateStream.seqId == null &&
@@ -142,7 +146,9 @@ async function refreshCoordinatorState(context: CoordinatorStepContext): Promise
 export async function runCoordinatorStep(context: CoordinatorStepContext): Promise<void> {
   const { queue, localBook, wallet } = context;
   const nextTradingAction = CFG.IS_TAKER ? context.nextAggression : context.nextQuote;
-  const nextAction = Math.min(context.nextEpochCheck, nextTradingAction);
+  const nextRefresh =
+    context.privateStream.disconnected || localBook.closed ? Infinity : context.nextPrivateRefresh;
+  const nextAction = Math.min(context.nextEpochCheck, nextTradingAction, nextRefresh);
   await queue.wait(Math.max(0, nextAction - nowMs()));
 
   if (context.signal?.aborted) return;
@@ -166,17 +172,9 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     bookReady = await resyncBook(localBook, context.signal);
   }
 
-  if (
-    !context.privateStream.disconnected &&
-    (actions.needsResync ||
-      actions.ownTradeOccurred ||
-      (context.privateStream.seqId == null && !localBook.closed))
-  ) {
-    await refreshCoordinatorState(context);
-  }
-
-  const now = nowMs();
-  if (now >= context.nextEpochCheck) {
+  const epochCheckTime = nowMs();
+  let epochNeedsRefresh = false;
+  if (epochCheckTime >= context.nextEpochCheck) {
     const epochBefore = STATE.epoch;
     try {
       const epochStatus = await runAssetEpochCheck(wallet);
@@ -198,14 +196,26 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
         );
         context.bookReady = false;
         bookReady = await resyncBook(localBook, context.signal);
-        await refreshCoordinatorState(context);
+        epochNeedsRefresh = true;
       }
     } catch (error: unknown) {
       context.assetReady = false;
       bookReady = false;
       logger.warn("asset state refresh failed; trading is paused:", errorMessage(error));
     }
-    context.nextEpochCheck = now + EPOCH_CHECK_MS;
+    context.nextEpochCheck = epochCheckTime + EPOCH_CHECK_MS;
+  }
+
+  // Own fills update inventory over the stream. Available collateral still comes from HTTP.
+  if (
+    epochNeedsRefresh ||
+    (!context.privateStream.disconnected &&
+      (actions.needsResync ||
+        actions.ownTradeOccurred ||
+        (!localBook.closed &&
+          (context.privateStream.seqId == null || nowMs() >= context.nextPrivateRefresh))))
+  ) {
+    await refreshCoordinatorState(context);
   }
 
   context.bookReady =
@@ -224,6 +234,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   }
 
   const oracleRepriceDue = actions.oracleChanged && hasFreshFairValue();
+  const now = nowMs();
 
   if (
     tradingEnabled &&
@@ -234,14 +245,12 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     if (result === "paused" && shouldPauseForFairValue(STATE.book)) {
       await cancelQuotesWhileStale(wallet);
     }
-    await refreshCoordinatorState(context);
     context.nextQuote =
       result === "reprice" ? nowMs() : now + jitter(CFG.QUOTE_LOOP_MS, CFG.QUOTE_JITTER_MS);
   }
 
   if (tradingEnabled && CFG.IS_TAKER && now >= context.nextAggression) {
     await runAggression(wallet);
-    await refreshCoordinatorState(context);
     context.nextAggression = now + jitter(CFG.AGGRESS_MS, CFG.AGGRESS_JITTER_MS);
   }
 }

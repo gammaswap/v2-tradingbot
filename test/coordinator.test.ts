@@ -99,6 +99,7 @@ function context() {
       buffered: [] as import("@gammaswap/v2-exchange-sdk").WebSocketMarketUpdate[],
     },
     nextEpochCheck: 2_000_000_000_000,
+    nextPrivateRefresh: Date.now() + 5_000,
     nextQuote: 0,
     nextAggression: 2_000_000_000_000,
     bookReady: true,
@@ -111,6 +112,7 @@ describe("coordinator step", () => {
     "keeps updating the book while %s work is pending",
     async (stage) => {
       const stepContext = context();
+      if (stage === "account") stepContext.nextPrivateRefresh = 0;
       const marketQueue = new RuntimeEventQueue();
       const controller = new AbortController();
 
@@ -164,7 +166,7 @@ describe("coordinator step", () => {
         expect(finished).toBe(false);
         expect(STATE.book?.seqId).toBe(11n);
         expect(STATE.book?.bids[0]?.price).toBe(400_000);
-        expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+        expect(runQuoteMaintenance).toHaveBeenCalledTimes(stage === "quotes" ? 1 : 0);
       } finally {
         release();
         controller.abort();
@@ -174,7 +176,7 @@ describe("coordinator step", () => {
     },
   );
 
-  it("schedules a new quote pass immediately after refreshing an interrupted batch", async () => {
+  it("schedules a new quote pass immediately after an interrupted batch", async () => {
     STATE.oracle.stale = false;
     STATE.fairValue = {
       protocolPrice: 500_000,
@@ -184,9 +186,9 @@ describe("coordinator step", () => {
       expiresInSec: 900,
       updatedAtMs: Date.now(),
     };
-    runQuoteMaintenance.mockResolvedValueOnce("reprice");
-    refreshPrivateState.mockImplementationOnce(async () => {
+    runQuoteMaintenance.mockImplementationOnce(async () => {
       vi.setSystemTime(Date.now() + 250);
+      return "reprice";
     });
     const stepContext = context();
 
@@ -195,7 +197,7 @@ describe("coordinator step", () => {
     await promise;
 
     expect(runQuoteMaintenance).toHaveBeenCalledOnce();
-    expect(refreshPrivateState).toHaveBeenCalledOnce();
+    expect(refreshPrivateState).not.toHaveBeenCalled();
     expect(stepContext.nextQuote).toBe(Date.now());
     expect(cancelQuotesWhileStale).not.toHaveBeenCalled();
   });
@@ -222,7 +224,7 @@ describe("coordinator step", () => {
     await promise;
 
     expect(cancelQuotesWhileStale).toHaveBeenCalledOnce();
-    expect(refreshPrivateState).toHaveBeenCalledOnce();
+    expect(refreshPrivateState).not.toHaveBeenCalled();
     expect(stepContext.nextQuote).toBeGreaterThan(Date.now());
   });
 
@@ -233,6 +235,33 @@ describe("coordinator step", () => {
 
     expect(runQuoteMaintenance).toHaveBeenCalledOnce();
     expect(runAggression).not.toHaveBeenCalled();
+  });
+
+  it("wakes for reconciliation between quotes and schedules the next refresh from completion", async () => {
+    const ctx = context();
+    ctx.nextQuote = Date.now() + 60_000;
+    refreshPrivateState.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    const step = runCoordinatorStep(ctx);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(refreshPrivateState).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(251);
+    await step;
+    expect(refreshPrivateState).toHaveBeenCalledOnce();
+    expect(ctx.nextPrivateRefresh).toBe(Date.now() + 5_000);
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+  });
+
+  it("coalesces a due refresh with own fills and a quote pass", async () => {
+    const ctx = context();
+    ctx.nextPrivateRefresh = Date.now();
+    ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
+    ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
+    await runCoordinatorStep(ctx);
+    expect(refreshPrivateState).toHaveBeenCalledOnce();
+    expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+    expect(ctx.nextPrivateRefresh).toBe(Date.now() + 5_000);
   });
 
   it("cancels resting quotes while the reference price is stale", async () => {
@@ -418,6 +447,7 @@ describe("coordinator step", () => {
 
     expect(runAggression).toHaveBeenCalledOnce();
     expect(runQuoteMaintenance).not.toHaveBeenCalled();
+    expect(refreshPrivateState).not.toHaveBeenCalled();
   });
 
   it.each([false, true])(
@@ -443,7 +473,7 @@ describe("coordinator step", () => {
       await runCoordinatorStep(stepContext);
 
       expect(runQuoteMaintenance).toHaveBeenCalledTimes(stale ? 0 : 1);
-      expect(refreshPrivateState).toHaveBeenCalledTimes(stale ? 0 : 1);
+      expect(refreshPrivateState).not.toHaveBeenCalled();
       expect(cancelQuotesWhileStale).toHaveBeenCalledTimes(stale ? 1 : 0);
       expect(runAggression).not.toHaveBeenCalled();
     },
