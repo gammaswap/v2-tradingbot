@@ -38,7 +38,7 @@ describe("asset lifecycle reconciliation", () => {
     const result = await reconcileAssetEpoch(state, current, {} as never, deps);
 
     expect(result).toEqual({ changed: false, resolved: false });
-    expect(state.asset).toBe(current);
+    expect(state.asset).toStrictEqual(current);
   });
 
   it("marks an unchanged resolved epoch without using resolutionPrice as the status", async () => {
@@ -51,6 +51,19 @@ describe("asset lifecycle reconciliation", () => {
     const result = await reconcileAssetEpoch(state, current, {} as never, deps);
 
     expect(result.resolved).toBe(true);
+    expect(deps.markResolved).toHaveBeenCalledOnce();
+  });
+
+  it("preserves a WebSocket resolution while the REST status is still unresolved", async () => {
+    const state = createInitialState();
+    state.epoch = 4n;
+    state.resolvedEpoch = 4n;
+    const deps = dependencies();
+
+    const result = await reconcileAssetEpoch(state, asset(4n), {} as never, deps);
+
+    expect(result).toEqual({ changed: false, resolved: true });
+    expect(state.asset?.isResolved).toBe(true);
     expect(deps.markResolved).toHaveBeenCalledOnce();
   });
 

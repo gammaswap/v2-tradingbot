@@ -42,6 +42,10 @@ export type RuntimeState = {
   accountBalance: number;
   baseBal: number;
   invBase: number;
+  inventorySeq: { epoch: bigint; seqId: bigint } | null;
+  resolvedEpoch: bigint | null;
+  expiredEpoch: bigint | null;
+  aggressionBlockedEpoch: bigint | null;
   epoch: bigint;
   lastMid: number;
   quoteModel: {
@@ -89,6 +93,10 @@ export function createInitialState(config = CFG): RuntimeState {
     accountBalance: 0,
     baseBal: 0,
     invBase: 0,
+    inventorySeq: null,
+    resolvedEpoch: null,
+    expiredEpoch: null,
+    aggressionBlockedEpoch: null,
     epoch: 0n,
     lastMid: config.AGGRESSION_CENTER_PRICE,
     quoteModel: null,

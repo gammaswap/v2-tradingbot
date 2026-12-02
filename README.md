@@ -28,7 +28,7 @@ if (!process.env.PRIVATE_KEY) throw new Error("PRIVATE_KEY is required");
 const options: TradingBotOptions = {
   wallet: new Wallet(process.env.PRIVATE_KEY),
   isTaker: false, // maker mode: passive ALO quote maintenance
-  apiUrl: "https://exchange-api.gammaswap.com/api",
+  apiUrl: "https://external-api.gammaswap.com/api",
   // Omit `api` only when the target exchange endpoint does not require it.
   api: {
     key: process.env.GAMMASWAP_API_KEY ?? "",
@@ -98,7 +98,7 @@ environment injection for the wallet and API credentials.
 
 Prices use GammaSwap protocol units: `1,000` is $0.001 and `999,000` is
 $0.999. Contract sizes use one million protocol units per contract. Orders
-require whole-unit sizes: the minimum and lot increment are both `1,000,000`
+submitted by this bot require whole-unit sizes: the minimum and lot increment are both `1,000,000`
 protocol units (one contract, representing 1 USDC at settlement). Size caps
 `maxOrderSize` and `aggression.maxAggressQty` must also be multiples of
 `1,000,000`. Prices and collateral amounts can still be fractional USDC. The

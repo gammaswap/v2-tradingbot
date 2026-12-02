@@ -13,6 +13,94 @@ TypeScript SDK for the GammaSwap v2 exchange.
 npm install @gammaswap/v2-exchange-sdk
 ```
 
+## Environment variables
+
+The SDK does not automatically load `.env` files. Your application must load
+environment variables itself. For Node.js applications, install `dotenv`:
+
+```sh
+npm install dotenv
+```
+
+Then load it before reading `process.env`:
+
+```ts
+import "dotenv/config";
+```
+
+Example `.env` file:
+
+```env
+# Exchange HTTP API
+API_URL=https://exchange-api.gammaswap.com/api/
+
+# EVM JSON-RPC endpoint
+RPC_URL=https://sepolia.base.org
+
+# Network
+CHAIN_ID=84532
+
+# Never commit this value or print it in logs
+PRIVATE_KEY=your-private-key
+
+# Required for Base Sepolia deposits unless supplied directly in code
+DEPOSIT_LEDGER_CONTRACT=0xYourDepositLedgerAddress
+
+# Optional websocket endpoints
+ORDERBOOK_WS_URL=wss://external-api.gammaswap.com/ws/
+ORACLE_FEED_WS_URL=wss://oracle-api.gammaswap.com/ws/
+```
+
+Do not commit `.env` files or private keys. Add `.env` to `.gitignore`.
+Environment variables are application configuration; the SDK client
+constructors receive their values explicitly.
+
+| Variable                  | Used for                            | Required                             |
+| ------------------------- | ----------------------------------- | ------------------------------------ |
+| `API_URL`                 | `InfoClient` and `ExchangeClient`   | Yes for HTTP clients                 |
+| `RPC_URL`                 | `DepositClient` JSON-RPC connection | Yes for deposits                     |
+| `CHAIN_ID`                | Network selection                   | Yes for signed/on-chain clients      |
+| `PRIVATE_KEY`             | Wallet signing                      | Yes for signed actions               |
+| `VERIFYING_CONTRACT`      | Standalone hashing helpers          | Only for direct hashing usage        |
+| `DEPOSIT_LEDGER_CONTRACT` | DepositLedger address               | Required on Base Sepolia currently   |
+| `ORDERBOOK_WS_URL`        | Exchange websocket endpoint         | Required for orderbook websocket use |
+| `ORACLE_FEED_WS_URL`      | Oracle websocket sample             | Required by oracle websocket samples |
+
+### Signing environment variables
+
+`VERIFYING_CONTRACT` is only used by the standalone hashing helpers and must
+match the exchange contract address for `CHAIN_ID`. It must not be set to the
+ledger, DepositLedger, or settlement-token address. It must be set to the
+exchange contract address.
+
+`ExchangeClient` derives the verifying contract from its configured
+`contracts.exchange`, so normal client usage does not depend on
+`VERIFYING_CONTRACT`.
+
+If using standalone hashing helpers, prefer passing an explicit domain:
+
+```ts
+const domain = getExchangeDomain(CHAIN_ID, EXCHANGE_CONTRACT);
+const orderHash = hashFillOrderJS(order, domain);
+```
+
+When using environment variables, load `dotenv` before importing the SDK
+because the default hashing domain is initialized when the hashing module is
+imported.
+
+## Production endpoints
+
+| Service             | Endpoint                                  |
+| ------------------- | ----------------------------------------- |
+| Exchange HTTP API   | `https://exchange-api.gammaswap.com/api/` |
+| Orderbook WebSocket | `wss://external-api.gammaswap.com/ws/`    |
+| Oracle WebSocket    | `wss://oracle-api.gammaswap.com/ws/`      |
+
+The HTTP API endpoint includes the `/api/` path. Local development uses
+different endpoints, such as `http://localhost:3000` for the HTTP API,
+`ws://localhost:4000` for the orderbook WebSocket, and `ws://localhost:8082`
+for the oracle WebSocket.
+
 ## Imports
 
 ```ts
@@ -98,12 +186,7 @@ decimal strings at JSON boundaries.
 
 Order and transfer inputs use human decimal strings:
 
-- Order `size` must be a whole-unit string, such as `"1"` or `"100"`. The
-  exchange minimum and lot increment are both one unit (`1,000,000` protocol
-  units). The installed SDK can represent two decimal places, but fractional
-  order sizes are no longer accepted by the exchange. Sample order and
-  cancel-replace scripts pass sizes directly to the SDK; use whole sizes.
-- Transfer `amount` allows up to two decimal places.
+- `size` and `amount` allow up to two decimal places.
 - `price` allows one decimal place and is interpreted as cents. For example,
   `99.9` becomes `999000n` in protocol units.
 - Invalid precision, zero amounts, out-of-range values, invalid nonces, and
@@ -169,7 +252,7 @@ nonces from your own coordinated source.
 
 ```ts
 const info = createInfoClient({
-  apiUrl: "https://exchange-api.gammaswap.com",
+  apiUrl: "https://exchange-api.gammaswap.com/api/",
 });
 ```
 
@@ -256,6 +339,9 @@ request options are supported by `ExchangeClient` action methods.
 - `getAssetAtEpoch({ assetId, epoch })` reads the state for the explicitly
   requested epoch, including that epoch's strike price, resolution price, and
   expiration.
+- Asset snapshots expose `totalVolume` and `totalMargin` as `bigint` when the
+  server reports them. Position snapshots expose `bookSeqId` as `bigint` when
+  present. Older servers can omit these fields.
 - `getResolutionPrice({ assetId, epoch })` fetches the resolution price for a
   specific asset and epoch from `/resolve/:assetId/:epoch`. It remains available
   for compatibility and for consumers that need the standalone resolution
@@ -273,7 +359,7 @@ signed payloads to the exchange API.
 import { Wallet } from "ethers";
 
 const exchange = createExchangeClient({
-  apiUrl: "https://exchange-api.gammaswap.com",
+  apiUrl: "https://exchange-api.gammaswap.com/api/",
   wallet: new Wallet(process.env.PRIVATE_KEY!),
   chainId: "84532",
 });
@@ -344,9 +430,9 @@ the configured wallet address as `sender`.
 | `epoch`            | Market epoch.                                                                                  |
 | `side`             | `false` for buy, `true` for sell.                                                              |
 | `price`            | Human decimal limit price string. One decimal place is allowed and interpreted as cents.       |
-| `size`             | Whole-unit order size string, such as `"1"` or `"100"`. Minimum and increment: one unit.       |
+| `size`             | Human decimal order size string. Up to two decimal places.                                     |
 | `amount`           | Human decimal withdrawal amount string. Up to two decimal places.                              |
-| `timeInForce`      | Optional time-in-force value. Defaults to `TimeInForce.GTC`.                                   |
+| `timeInForce`      | Optional time-in-force value: `GTC`, `FOK`, `IOC`, or `ALO`. Defaults to `TimeInForce.GTC`.    |
 | `nonce`            | Optional action nonce. Defaults to `nonceManager.next()`.                                      |
 | `replacementNonce` | Optional nonce for the replacement order in cancel-replace. Defaults to `nonceManager.next()`. |
 | `orderHash`        | Existing order id/hash to cancel.                                                              |
@@ -377,13 +463,76 @@ the configured wallet address as `sender`.
 `DepositClient` sends on-chain transactions for deposit-related settlement token
 flows.
 
+### DepositClient environment setup
+
+`DepositClient` is different from `ExchangeClient`: it sends transactions
+directly to the blockchain through an EVM JSON-RPC endpoint. It does not use
+`API_URL` or the exchange HTTP API.
+
+For Base and Base Sepolia, provide the deployed `DepositLedger` address explicitly:
+
 ```ts
+import "dotenv/config";
 import { Wallet } from "ethers";
+import { createDepositClient } from "@gammaswap/v2-exchange-sdk";
+
+if (!process.env.RPC_URL) throw new Error("RPC_URL is required");
+if (!process.env.PRIVATE_KEY) throw new Error("PRIVATE_KEY is required");
+if (!process.env.DEPOSIT_LEDGER_CONTRACT) {
+  throw new Error("DEPOSIT_LEDGER_CONTRACT is required for Base Sepolia");
+}
 
 const deposit = createDepositClient({
-  rpcUrl: `BASE_SEPOLIA_RPC_URL`,
-  wallet: new Wallet(process.env.PRIVATE_KEY!),
+  rpcUrl: process.env.RPC_URL,
+  wallet: new Wallet(process.env.PRIVATE_KEY),
   chainId: "84532",
+  depositLedger: process.env.DEPOSIT_LEDGER_CONTRACT,
+});
+```
+
+The SDK verifies that the RPC network matches `chainId`. It then reads the
+settlement token, Permit2, and AccountLedger addresses from the DepositLedger
+contract.
+
+Amounts are human decimal strings using six settlement-token decimals:
+
+```ts
+const amount = "100.25";
+```
+
+For a normal approval-based deposit:
+
+```ts
+await deposit.approveDepositLedger({
+  amount,
+  confirmations: 1,
+});
+
+const result = await deposit.deposit({
+  amount,
+  confirmations: 1,
+  logTxId: false,
+});
+
+console.log(result.tx.hash);
+console.log(result.txId);
+```
+
+For a Permit2 deposit, approve Permit2 first, then call
+`depositWithPermit()`:
+
+```ts
+await deposit.approvePermit2({
+  amount,
+  confirmations: 1,
+});
+
+const result = await deposit.depositWithPermit({
+  amount,
+  nonce: "0",
+  deadline: "2000000000",
+  confirmations: 1,
+  logTxId: false,
 });
 ```
 
@@ -425,10 +574,20 @@ const deposit = createDepositClient({
 - The client checks the RPC chain ID before contract reads and transactions.
 - `depositLedger` can be passed explicitly or resolved from the default
   contracts for the configured chain.
+- The current Base Sepolia default configuration does not include a
+  `depositLedger` address. Pass `depositLedger` explicitly or provide it
+  through `contracts`.
+- The localhost configuration includes a hard-coded DepositLedger address for
+  local development only.
 - Settlement token, Permit2, and account ledger addresses are read from the
   deposit ledger contract.
+- `deposit()` and `depositWithPermit()` wait for transaction confirmation and
+  return the transaction response, receipt, deposited amount, and queued
+  deposit transaction ID.
 - `deposit()` logs the deposit `txId` by default. Pass `logTxId: false` in the
   input to suppress that log.
+- Never use the sample test mnemonic or a production private key in source
+  control.
 
 ## ExchangeWebSocketClient
 
@@ -437,7 +596,7 @@ const deposit = createDepositClient({
 
 ```ts
 const ws = createExchangeWebSocketClient({
-  websocketUrl: "wss://exchange-api.gammaswap.com",
+  websocketUrl: "wss://external-api.gammaswap.com/ws/",
   onError: (error) => console.error(error),
 });
 
@@ -462,6 +621,8 @@ ws.close();
 - `maxReconnectDelayMs`: optional reconnect delay cap, defaults to `30000`.
 - `ackTimeoutMs`: optional subscribe/unsubscribe acknowledgement timeout,
   defaults to `15000`.
+- `connectTimeoutMs`: optional handshake timeout; a connect attempt that has
+  not opened by then is dropped and retried. Defaults to `15000`.
 - `onError`: optional global error callback.
 
 ### Available functions and properties:
@@ -479,12 +640,18 @@ ws.close();
 - `onTrade(update)`
 - `onCancel(update)`
 - `onResolution(update)`
+- `onResolutionAttempt(update)`
 - `onError(error)`
 - `onResyncRequired(assetId)`
 
 ### Notes:
 
 - One client can subscribe to multiple asset IDs.
+- Each subscription receives every epoch of its asset. Match `assetId` and
+  `epoch` before [reconciling updates with REST snapshots](WS_DOCS.md#client-reconciliation-rules).
+- `onUpdate` receives sequenced order, trade, cancel, and resolution updates.
+  `onResolutionAttempt` receives attempts with a candidate `data.price` of type
+  `bigint` or `null`. An attempt leaves the epoch open and carries no `seqId`.
 - Subscribing multiple handlers to the same asset ID sends one server
   subscription and fans updates out locally.
 - The unsubscribe function returned by `subscribeOrderBook()` removes only that
@@ -512,7 +679,7 @@ ws.close();
 
 ```ts
 const oracle = createOracleWebSocketClient({
-  websocketUrl: "wss://exchange-api.gammaswap.com",
+  websocketUrl: "wss://oracle-api.gammaswap.com/ws/",
   stalePriceTimeoutMs: 30_000,
   onError: (error) => console.error(error),
 });
@@ -538,6 +705,8 @@ oracle.close();
 - `maxReconnectDelayMs`: optional reconnect delay cap, defaults to `30000`.
 - `ackTimeoutMs`: optional subscribe/unsubscribe acknowledgement timeout,
   defaults to `15000`.
+- `connectTimeoutMs`: optional handshake timeout; a connect attempt that has
+  not opened by then is dropped and retried. Defaults to `15000`.
 - `stalePriceTimeoutMs`: optional maximum time without a price update for a
   subscribed symbol, defaults to `30000`.
 - `onError`: optional global error callback.
@@ -613,6 +782,22 @@ pnpm sample:ws:book
 pnpm sample:ws:oracle
 ```
 
+The deposit sample reads these environment variables:
+
+```env
+RPC_URL=http://localhost:8545
+CHAIN_ID=31337
+TEST_MNEMONIC=test test test test test test test test test test test junk
+WALLET_INDEX=0
+DEPOSIT_LEDGER_CONTRACT=0x...
+DEPOSIT_AMOUNT=1000
+```
+
+`DEPOSIT_LEDGER_CONTRACT` is optional for the localhost sample because the SDK
+has a localhost default. It is required when using a chain without a default
+DepositLedger address, such as the current Base Sepolia configuration. Use a
+test mnemonic only with a local development chain.
+
 The older direct API examples live in `scripts/api`.
 
 ## Development
@@ -627,14 +812,32 @@ pnpm test
 pnpm validate:package
 ```
 
-`pnpm validate:package` creates the publishable tarball with pnpm, verifies its
-allowlisted contents, installs it into a temporary consumer project, and tests
-the package-root runtime import and TypeScript declarations from that packed
+`pnpm validate:package` inspects the package contents with the available pack
+dry-run command (`pnpm pack --dry-run`, or `npm pack --dry-run` when the
+installed pnpm version does not support that option), creates the actual
+publishable tarball with pnpm, installs it into a temporary consumer project,
+and tests the package root and public subpath imports from that packed
 artifact.
+
+To check balances and positions for multiple accounts against a running
+exchange, set comma-separated `ACCOUNT_LIST` and `ASSET_ID_LIST` values and
+run:
+
+```sh
+API_URL=http://localhost:3000 \
+ACCOUNT_LIST=0xAccountOne,0xAccountTwo \
+ASSET_ID_LIST=1,2,3 \
+pnpm test:accounts
+```
+
+The script gets each asset's current epoch and calls `getPosition()` for every
+account/asset combination at that epoch. Set `EPOCH` to use one explicit epoch
+for every asset instead. Balance, asset, and position requests within each
+stage run concurrently.
 
 ### Release validation
 
 CI runs the build, tests, typecheck, lint, formatting check, and packed-package
 validation. The packed-package check installs the generated tarball into a
-temporary consumer project and verifies the package-root import and TypeScript
-declarations before publishing.
+temporary consumer project and verifies the package root and public subpath
+imports before publishing.

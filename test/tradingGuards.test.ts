@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createInitialState } from "../src/runtime/state.js";
-import { canTradeCurrentAsset } from "../src/runtime/tradingGuards.js";
+import { canTradeCurrentAsset, isCurrentEpochExpired } from "../src/runtime/tradingGuards.js";
 import type { Asset } from "../src/utils/types.js";
 
 function activeAsset(epoch: bigint, isResolved = false): Asset {
@@ -43,6 +43,43 @@ describe("current asset trading guard", () => {
     state.epoch = 4n;
     state.asset = activeAsset(4n);
 
-    expect(canTradeCurrentAsset(state)).toBe(true);
+    expect(canTradeCurrentAsset(state, 1_699_999_999_000)).toBe(true);
+  });
+
+  it("stops new orders at expiration while preserving the expired-epoch signal", () => {
+    const state = createInitialState();
+    state.epoch = 4n;
+    state.asset = activeAsset(4n);
+
+    expect(canTradeCurrentAsset(state, 1_700_000_000_000)).toBe(false);
+    expect(isCurrentEpochExpired(state, 1_700_000_000_000)).toBe(true);
+  });
+
+  it("honors an exchange expiry rejection before the local expiration time", () => {
+    const state = createInitialState();
+    state.epoch = 4n;
+    state.asset = activeAsset(4n);
+    state.expiredEpoch = 4n;
+
+    expect(canTradeCurrentAsset(state, 1_699_999_999_000)).toBe(false);
+  });
+
+  it("does not reopen a resolved epoch when REST status lags the stream", () => {
+    const state = createInitialState();
+    state.epoch = 4n;
+    state.asset = activeAsset(4n);
+    state.resolvedEpoch = 4n;
+
+    expect(canTradeCurrentAsset(state, 1_699_999_999_000)).toBe(false);
+  });
+
+  it("does not block the next epoch with an earlier epoch's rejection", () => {
+    const state = createInitialState();
+    state.epoch = 5n;
+    state.asset = activeAsset(5n);
+    state.expiredEpoch = 4n;
+    state.resolvedEpoch = 4n;
+
+    expect(canTradeCurrentAsset(state, 1_699_999_999_000)).toBe(true);
   });
 });

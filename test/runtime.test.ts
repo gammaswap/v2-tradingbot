@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ZeroHash } from "ethers";
+import { HttpResponseError } from "@gammaswap/v2-exchange-sdk";
 import type { ApiAssetResponse, PendingOrder } from "../src/utils/types.js";
 
 const apiGetAsset = vi.fn();
@@ -29,6 +30,7 @@ const {
   cancelAllOrders,
   cancelAllOpenOrdersOnShutdown,
   cancelQuotesWhileStale,
+  cancelQuotesForExpiredEpoch,
   reconcileOrderIntents,
   runAssetEpochCheck,
   runAggression,
@@ -57,6 +59,7 @@ function asset(epoch: bigint, overrides: Partial<ApiAssetResponse> = {}): ApiAss
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.setSystemTime(1_700_000_000_000);
   STATE.asset = asset(4n);
   STATE.epoch = 4n;
   STATE.book = {
@@ -70,6 +73,10 @@ beforeEach(() => {
   STATE.fairValue = null;
   STATE.quoteModel = null;
   STATE.oracle.price = null;
+  STATE.inventorySeq = null;
+  STATE.resolvedEpoch = null;
+  STATE.expiredEpoch = null;
+  STATE.aggressionBlockedEpoch = null;
   apiGetAsset.mockReset();
   apiGetBalance.mockReset();
   apiGetPending.mockReset();
@@ -133,7 +140,7 @@ describe("asset epoch lifecycle", () => {
     const result = await runAssetEpochCheck({} as never);
 
     expect(result).toEqual({ changed: false, resolved: false });
-    expect(STATE.asset).toBe(current);
+    expect(STATE.asset).toStrictEqual(current);
     expect(STATE.asset?.strikePrice).toBe(612_345n);
     expect(STATE.asset?.expiration).toBe(1_700_123_456n);
     expect(apiClaim).not.toHaveBeenCalled();
@@ -400,6 +407,41 @@ describe("resolved-epoch trading guards", () => {
   });
 });
 
+describe("expired-epoch order handling", () => {
+  it("cancels resting quotes after expiration without waiting on quote maintenance", async () => {
+    STATE.asset!.expiration = BigInt(Math.floor(Date.now() / 1_000));
+    apiGetPending.mockResolvedValue({ buys: [{ id: "resting" }], sells: [] });
+    apiCancelOrder.mockResolvedValue({ data: { status: "CANCELLED" } });
+
+    await cancelQuotesForExpiredEpoch({} as never);
+
+    expect(apiCancelOrder).toHaveBeenCalledWith(expect.anything(), 4n, ZeroHash);
+    expect(apiSendOrder).not.toHaveBeenCalled();
+  });
+
+  it("does not cancel active quotes through the expired-epoch path", async () => {
+    await cancelQuotesForExpiredEpoch({} as never);
+
+    expect(apiGetPending).not.toHaveBeenCalled();
+    expect(apiCancelOrder).not.toHaveBeenCalled();
+  });
+
+  it("stops IOC attempts for an epoch rejected as expiring", async () => {
+    const bot = createBotContext({ ASSET_ID: "123", IS_TAKER: true });
+    Object.assign(bot.state, {
+      asset: STATE.asset,
+      epoch: 4n,
+      book: STATE.book,
+      aggressionBlockedEpoch: 4n,
+    });
+
+    await runWithBotContext(bot, () => runAggression({} as never));
+
+    expect(apiSendOrder).not.toHaveBeenCalled();
+    expect(bot.orderIntents.getOutstanding()).toEqual([]);
+  });
+});
+
 describe("active quote batches", () => {
   let botContext: ReturnType<typeof createBotContext>;
   const wallet = { address: "0xwallet" } as never;
@@ -531,6 +573,20 @@ describe("active quote batches", () => {
       expect(botContext.orderIntents.getOutstanding()).toEqual([]);
     },
   );
+
+  it("stops remaining batch phases after an explicit replacement expiry rejection", async () => {
+    addPendingBuy("old-buy", 300_000);
+    apiCancelReplaceOrder.mockRejectedValueOnce(
+      new HttpResponseError(400, "Bad Request", { error: "MARKET_EXPIRED" }),
+    );
+
+    expect(await runBatch()).toBe("paused");
+
+    expect(botContext.state.expiredEpoch).toBe(4n);
+    expect(botContext.state.pending.has("old-buy")).toBe(true);
+    expect(botContext.orderIntents.getOutstanding("cancel-replace")).toEqual([]);
+    expect(apiSendOrder).not.toHaveBeenCalled();
+  });
 
   it("continues the batch when target movement stays within one tick", async () => {
     const response = deferred<typeof accepted>();

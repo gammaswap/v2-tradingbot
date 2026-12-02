@@ -1,7 +1,9 @@
 import { type TrackedOrderIntent, type IntentOutcome } from "./orderIntent.js";
+import { HttpResponseError } from "@gammaswap/v2-exchange-sdk";
 import {
   RUNTIME_ORDER_INTENTS as ORDER_INTENTS,
   RUNTIME_QUOTE_COOLDOWNS as QUOTE_COOLDOWNS,
+  RUNTIME_STATE as STATE,
 } from "./context.js";
 
 type ApiResponse = {
@@ -11,6 +13,37 @@ type ApiResponse = {
 
 function requestHash(response: ApiResponse): string | null {
   return response.request?.orderHash ?? null;
+}
+
+function noteOrderExpiry(intent: TrackedOrderIntent, reason: unknown): boolean {
+  if (reason !== "MARKET_EXPIRED" && reason !== "EPOCH_EXPIRING") return false;
+  if (intent.epoch === STATE.epoch) {
+    if (reason === "MARKET_EXPIRED") {
+      STATE.expiredEpoch = intent.epoch;
+    } else {
+      STATE.aggressionBlockedEpoch = intent.epoch;
+    }
+  }
+  return true;
+}
+
+export function handleOrderExpiryError(intent: TrackedOrderIntent, error: unknown): boolean {
+  if (
+    intent.kind === "cancel" ||
+    !(error instanceof HttpResponseError) ||
+    error.status !== 400 ||
+    typeof error.data !== "object" ||
+    error.data === null
+  ) {
+    return false;
+  }
+  const reason = (error.data as Record<string, unknown>).error;
+  if (!noteOrderExpiry(intent, reason)) return false;
+  ORDER_INTENTS.markCompleted(
+    intent,
+    intent.kind === "place" ? "order-rejected" : "replacement-failed",
+  );
+  return true;
 }
 
 function startQuoteCooldown(intent: TrackedOrderIntent, reason: string): void {
@@ -37,6 +70,7 @@ export function handlePlaceOrderResponse(intent: TrackedOrderIntent, response: A
   if (outcome != null) {
     ORDER_INTENTS.markCompleted(intent, outcome, requestHash(response));
     if (outcome === "order-rejected") {
+      noteOrderExpiry(intent, response.data?.reason);
       startQuoteCooldown(intent, `new order rejected: ${response.data?.reason ?? "unknown"}`);
     }
   } else {
@@ -69,6 +103,7 @@ export function handleCancelReplaceResponse(
   const status = data.status;
   const cancelStatus = data.cancel?.status;
   const hash = requestHash(response);
+  noteOrderExpiry(intent, data.replacement?.reason ?? data.reason);
 
   if (status === "SUCCESS") {
     ORDER_INTENTS.markCompleted(intent, "cancel-replace-succeeded", hash);

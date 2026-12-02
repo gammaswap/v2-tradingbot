@@ -203,6 +203,7 @@ function normalizeBook(data: any): ApiBookResponse {
 function normalizePending(data: any, address: string, epoch: number): ApiPendingResponse {
   return {
     assetId: parseBigIntField(data.assetId ?? CFG.ASSET_ID, "pending.assetId"),
+    seqId: parseBigIntField(data.seqId, "pending.seqId"),
     ts: parseBigIntField(data.ts ?? Date.now(), "pending.ts"),
     epoch: parseBigIntField(data.epoch ?? epoch, "pending.epoch"),
     buys: normalizePendingOrders(data.buys ?? [], "buy", epoch).map((order) => ({
@@ -231,6 +232,8 @@ function normalizePosition(data: any, epoch: number): ApiPositionResponse {
     assetId: parseBigIntField(data.assetId ?? CFG.ASSET_ID, "position.assetId"),
     epoch: parseBigIntField(data.epoch ?? epoch, "position.epoch"),
     ts: parseNumberField(data.ts ?? Date.now(), "position.ts"),
+    bookSeqId:
+      data.bookSeqId == null ? undefined : parseBigIntField(data.bookSeqId, "position.bookSeqId"),
     size: parseBigIntField(data.size, "position.size"),
     margin: parseBigIntField(data.margin, "position.margin"),
     balance: parseBigIntField(data.balance, "position.balance"),
@@ -257,6 +260,12 @@ export function normalizeAsset(data: any): ApiAssetResponse {
   return {
     assetId: parseBigIntField(data.assetId, "asset.assetId"),
     epoch: parseBigIntField(data.epoch, "asset.epoch"),
+    ...(data.totalVolume == null
+      ? {}
+      : { totalVolume: parseBigIntField(data.totalVolume, "asset.totalVolume") }),
+    ...(data.totalMargin == null
+      ? {}
+      : { totalMargin: parseBigIntField(data.totalMargin, "asset.totalMargin") }),
     registered: Boolean(data.registered),
     expiration: parseBigIntField(data.expiration, "asset.expiration"),
     assetType: parseBigIntField(data.assetType, "asset.assetType"),
@@ -428,9 +437,7 @@ export async function apiCancelReplaceOrder(
     side: input.side === "buy" ? OrderSide.BUY : OrderSide.SELL,
     price: protocolPriceToSdkInput(input.price),
     size: protocolAmountToSdkInput(input.size),
-    // The installed SDK exposes GTC/FOK/IOC constants but the API also
-    // supports ALO as value 3.
-    timeInForce: input.timeInForce ?? 3n,
+    timeInForce: input.timeInForce ?? TimeInForce.ALO,
     allOrNothing: input.allOrNothing ?? false,
     nonce: input.nonce,
     replacementNonce: input.replacementNonce,

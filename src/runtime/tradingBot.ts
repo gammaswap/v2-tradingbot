@@ -10,6 +10,7 @@ import {
 import { apiGetAsset, apiGetBalance, apiGetPosition } from "../api/api.js";
 import { cancelAllOpenOrdersOnShutdown, cleanUpAllOrders, hasPendingOrders } from "./loops.js";
 import { initializePeriodLength } from "./state.js";
+import { applyPositionSnapshot } from "./inventory.js";
 import { RuntimeEventQueue } from "./events.js";
 import { startOracleFeed, type OracleFeed } from "./oracle.js";
 import { startOrderBookFeed, type OrderBookFeed } from "./orderbook.js";
@@ -374,8 +375,9 @@ export class TradingBot {
     await sleep(1000 * 2);
     const balance = await apiGetBalance();
     const position = await apiGetPosition(STATE.epoch);
-    STATE.invBase =
-      protocolValueToSafeNumber(position.balance, "position balance") * (position.bSide ? -1 : 1);
+    if (!applyPositionSnapshot(position)) {
+      throw new Error("Unable to initialize inventory from the position snapshot");
+    }
     STATE.accountBalance = protocolValueToSafeNumber(balance.balance, "account balance");
     STATE.baseBal = protocolValueToSafeNumber(
       balance.balance - balance.pending,

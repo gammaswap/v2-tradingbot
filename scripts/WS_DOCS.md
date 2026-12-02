@@ -1,6 +1,6 @@
 # WebSocket API
 
-The market WebSocket publishes order, trade, cancel, and resolution updates for subscribed `assetId` values.
+The market WebSocket publishes order, trade, cancel, resolution, and resolution attempt updates for subscribed `assetId` values.
 This document describes the direct WebSocket protocol for clients that send and receive raw JSON messages.
 
 Default local base URL:
@@ -12,7 +12,7 @@ ws://127.0.0.1:4000
 Production base URL:
 
 ```text
-wss://exchange-api.gammaswap.com/ws/
+wss://external-api.gammaswap.com/ws/
 ```
 
 ## Local Direct Client
@@ -54,7 +54,7 @@ The script opens `WS_SERVICE_URL`, sends this subscription after the socket open
 
 ### Subscribe
 
-Subscribe to market updates for one asset:
+Subscribe to market updates for all epochs of one asset:
 
 ```json
 {
@@ -122,7 +122,12 @@ Sent when a client message cannot be handled:
 
 ## Market Updates
 
-Market update messages include a `type`, `seqId`, and event-specific `data` object. The `data` object is the event payload published by the exchange relayer.
+Every market update includes a `type` and a `data` object with `assetId` and
+`epoch`. Order, trade, cancel, and resolution messages also carry the numeric
+`seqId` for that `(data.assetId, data.epoch)` book. Compare it with the `seqId` in
+the [REST book snapshot](API_DOCS.md#order-book) for the same pair. Follow the
+[client reconciliation rules](#client-reconciliation-rules) when
+loading a snapshot or handling a resolution.
 
 ### Order
 
@@ -130,17 +135,44 @@ Market update messages include a `type`, `seqId`, and event-specific `data` obje
 {
   "type": "order",
   "seqId": 123,
-  "data": {}
+  "data": {
+    "orderId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "assetId": "1",
+    "epoch": "3",
+    "price": "650000",
+    "side": "sell",
+    "size": "10000000",
+    "arrivalTime": "1785142225",
+    "tif": "GTC",
+    "type": "limit"
+  }
 }
 ```
 
 ### Trade
 
+`data.id` is the decimal-string journal sequence. A value of `"0"` means there
+is no journal entry destined for the contract, as with a self-trade prevention
+event. The envelope still carries the book's `seqId`.
+
 ```json
 {
   "type": "trade",
   "seqId": 124,
-  "data": {}
+  "data": {
+    "id": "9001",
+    "orderId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+    "assetId": "1",
+    "epoch": "3",
+    "price": "650000",
+    "side": "buy",
+    "size": "4000000",
+    "arrivalTime": "1785142230",
+    "fillPrice": "650000",
+    "fill": "4000000",
+    "tif": "GTC",
+    "type": "limit"
+  }
 }
 ```
 
@@ -150,17 +182,53 @@ Market update messages include a `type`, `seqId`, and event-specific `data` obje
 {
   "type": "cancel",
   "seqId": 125,
-  "data": {}
+  "data": {
+    "orderId": "0x3333333333333333333333333333333333333333333333333333333333333333",
+    "cancelId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "assetId": "1",
+    "epoch": "3",
+    "arrivalTime": "1785142265"
+  }
 }
 ```
 
 ### Resolution
 
+`data.id` is the decimal-string journal sequence. A resolved epoch without fills
+can report `"0"` here while still carrying a book `seqId` in the envelope.
+
 ```json
 {
   "type": "resolution",
   "seqId": 126,
-  "data": {}
+  "data": {
+    "id": "9002",
+    "orderId": "0x4444444444444444444444444444444444444444444444444444444444444444",
+    "assetId": "1",
+    "epoch": "3",
+    "price": "65282497628",
+    "arrivalTime": "1785142584"
+  }
+}
+```
+
+### Resolution attempt
+
+A resolution attempt leaves the epoch open and carries no `seqId`. Its `price`
+is a decimal string when the attempt has a candidate price and `null` otherwise.
+
+```json
+{
+  "type": "resolution_attempt",
+  "data": {
+    "orderId": "0x5555555555555555555555555555555555555555555555555555555555555555",
+    "assetId": "1",
+    "epoch": "3",
+    "price": null,
+    "arrivalTime": "1785142570",
+    "strategy": "1",
+    "sources": "23043"
+  }
 }
 ```
 
@@ -220,3 +288,42 @@ ws.on("close", () => {
   console.log("connection closed");
 });
 ```
+
+## Client Reconciliation Rules
+
+Use [REST order book snapshots](API_DOCS.md#order-book) as the source of truth
+and [WebSocket market updates](#market-updates) to keep a local book
+current between snapshots. Keep a separate book and sequence for each
+`(assetId, epoch)`. A WebSocket subscription covers all epochs of its asset.
+
+### Startup
+
+1. Subscribe to the asset and start buffering updates for the epochs you track.
+2. After receiving `subscribed`, load `GET /book/:assetId/:epoch` for each tracked
+   epoch. SDK callers use `subscribeOrderBook()` and `getOrderBook()`.
+3. For each book, apply buffered updates for the matching `data.assetId` and
+   `data.epoch` in sequence order, starting with updates newer than the snapshot
+   `seqId`. Advance the local sequence after each update.
+
+### Reconciliation
+
+Reload the REST snapshot after reconnecting, switching books, detecting missed
+updates or a sequence regression, or receiving an event that cannot be applied.
+Discard the stale buffer and buffer incoming updates while fetching the fresh
+snapshot. Resume from the new snapshot's sequence for the same book. WebSocket
+delivery is not durable, so reconnecting can leave gaps in the stream.
+
+A `resolution` update closes its epoch. Stop applying updates for that epoch,
+discard its buffered updates, and refresh the snapshot. After the relayer retires
+the book, REST returns an empty snapshot with `seqId: 0`. Use the resolution event
+or the epoch's `isResolved` status from `GET /asset/:assetId/:epoch` to decide
+whether to resume applying updates. A `resolution_attempt` leaves the epoch open
+and has no book sequence.
+
+### Position snapshots
+
+A [REST position snapshot](API_DOCS.md#get-positionaccountassetidepoch)
+reports `bookSeqId` as a decimal string. It gives the last book sequence reflected
+in that position, or `"0"` when none has been recorded. Compare it as an integer
+with a book snapshot or sequenced update for the same `(assetId, epoch)`. The SDK
+exposes these sequence values as `bigint`.

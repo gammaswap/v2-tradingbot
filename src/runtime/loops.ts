@@ -43,12 +43,14 @@ import { markFairValueStale, refreshFairValueFromCachedOracle } from "./fairValu
 import type { PendingOrder, AssetEpochCheckResult, BookSnapshot } from "../utils/types.js";
 import { TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { makeQuoteSlot, planOrders } from "./orderPlanner.js";
-import { canTradeCurrentAsset } from "./tradingGuards.js";
+import { canTradeCurrentAsset, isCurrentEpochExpired } from "./tradingGuards.js";
+import { applyPositionSnapshot } from "./inventory.js";
 import { reconcileAssetEpoch } from "./assetLifecycle.js";
 import { RUNTIME_ORDER_INTENTS as ORDER_INTENTS } from "./context.js";
 import {
   handleCancelReplaceResponse,
   handleCancelResponse,
+  handleOrderExpiryError,
   handlePlaceOrderResponse,
 } from "./intentResponses.js";
 import { RUNTIME_QUOTE_COOLDOWNS as QUOTE_COOLDOWNS } from "./context.js";
@@ -249,8 +251,7 @@ export async function refreshPrivateState(wallet: Wallet): Promise<void> {
       balance.balance - balance.pending,
       "available base balance",
     );
-    STATE.invBase =
-      protocolValueToSafeNumber(position.balance, "position balance") * (position.bSide ? -1 : 1);
+    applyPositionSnapshot(position);
     logger.info("trading state refreshed:", {
       pending: STATE.pending.size,
       baseBal: STATE.baseBal,
@@ -290,6 +291,17 @@ function applyPendingResponse(pendingResp: Awaited<ReturnType<typeof apiGetPendi
   }
 
   STATE.pending = next;
+}
+
+export async function cancelQuotesForExpiredEpoch(wallet: Wallet): Promise<void> {
+  if (!isCurrentEpochExpired(STATE)) return;
+  try {
+    if (await hasPendingOrders()) {
+      await apiCancelOrder(wallet, STATE.epoch, ZeroHash);
+    }
+  } catch (error: unknown) {
+    logger.warn("expired-epoch cancellation failed:", errorMessage(error));
+  }
 }
 
 /**
@@ -522,6 +534,7 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
         price: instr.price,
         size: instr.size,
         targetOrderHash: instr.cancelId,
+        timeInForce: TimeInForce.ALO,
       });
     ORDER_INTENTS.markAttempted(intent);
     try {
@@ -532,7 +545,7 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
         price: instr.price,
         size: instr.size,
         allOrNothing: false,
-        timeInForce: 3n,
+        timeInForce: TimeInForce.ALO,
         nonce: intent.nonce,
         replacementNonce: intent.replacementNonce!,
       });
@@ -544,7 +557,9 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
         cancelId: instr.cancelId,
       });
     } catch (e: unknown) {
-      ORDER_INTENTS.markUnknown(intent);
+      if (!handleOrderExpiryError(intent, e)) {
+        ORDER_INTENTS.markUnknown(intent);
+      }
       logger.warn(
         `failed cancel replace cancelId: ${instr.cancelId}, price: ${instr.price}, ` +
           `size: ${instr.size}, side: ${instr.side}, error:`,
@@ -616,7 +631,7 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
         side: instr.side,
         price: instr.price,
         size: instr.size,
-        timeInForce: 3n,
+        timeInForce: TimeInForce.ALO,
       });
     if (intent.kind !== "place") return;
     ORDER_INTENTS.markAttempted(intent);
@@ -626,13 +641,15 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
         side: intent.side,
         price: intent.price,
         size: intent.size,
-        tif: 3n,
+        tif: TimeInForce.ALO,
         nonce: intent.nonce,
       });
       handlePlaceOrderResponse(intent, response);
       logger.info("placed order", { price: instr.price, size: instr.size, side: instr.side });
     } catch (e: unknown) {
-      ORDER_INTENTS.markUnknown(intent);
+      if (!handleOrderExpiryError(intent, e)) {
+        ORDER_INTENTS.markUnknown(intent);
+      }
       logger.warn(
         `failed to place order price: ${instr.price}, size: ${instr.size}, side: ${instr.side}, error:`,
         errorMessage(e),
@@ -834,6 +851,7 @@ export async function runAggression(wallet: Wallet) {
     logger.info("aggression skipped: current asset is unavailable or resolved");
     return;
   }
+  if (STATE.aggressionBlockedEpoch === STATE.epoch) return;
   if (shouldPauseForAggression(book)) {
     logger.info("aggression skipped: reference price is stale or unavailable");
     return;
@@ -947,17 +965,17 @@ export async function runAggression(wallet: Wallet) {
     "reference:",
     refPrice,
   );
+  const intent = ORDER_INTENTS.getOrCreate({
+    kind: "place",
+    assetId: CFG.ASSET_ID,
+    epoch: STATE.epoch,
+    slot: `aggression-${side}`,
+    side,
+    price: aggressivePrice,
+    size: tradeQty,
+    timeInForce: TimeInForce.IOC,
+  });
   try {
-    const intent = ORDER_INTENTS.getOrCreate({
-      kind: "place",
-      assetId: CFG.ASSET_ID,
-      epoch: STATE.epoch,
-      slot: `aggression-${side}`,
-      side,
-      price: aggressivePrice,
-      size: tradeQty,
-      timeInForce: TimeInForce.IOC,
-    });
     ORDER_INTENTS.markAttempted(intent);
     const resp = await apiSendOrder(wallet, {
       epoch: STATE.epoch,
@@ -981,22 +999,8 @@ export async function runAggression(wallet: Wallet) {
       balance.balance - balance.pending,
       "available base balance",
     );
-    if (resp.data) {
-      const responseData = resp.data as
-        { status?: string; filled?: string | number | bigint } | undefined;
-      if (responseData?.status === "FILLED" || responseData?.status === "PARTIALLY_FILLED") {
-        const tradeQty = protocolValueToSafeNumber(
-          BigInt(responseData.filled ?? 0),
-          "aggression fill",
-        );
-        if (side === "buy") {
-          STATE.invBase += tradeQty;
-        } else {
-          STATE.invBase -= tradeQty;
-        }
-      }
-    }
   } catch (e: unknown) {
+    handleOrderExpiryError(intent, e);
     logger.warn("aggression error:", errorMessage(e));
   }
 

@@ -27,9 +27,13 @@ export async function reconcileAssetEpoch(
   }
 
   if (currentAsset.epoch === state.epoch) {
-    state.asset = currentAsset;
-    if (currentAsset.isResolved) deps.markResolved();
-    return { changed: false, resolved: currentAsset.isResolved };
+    const resolved = currentAsset.isResolved || state.resolvedEpoch === currentAsset.epoch;
+    state.asset = { ...currentAsset, isResolved: resolved };
+    if (resolved) {
+      state.resolvedEpoch = currentAsset.epoch;
+      deps.markResolved();
+    }
+    return { changed: false, resolved };
   }
 
   if (currentAsset.epoch < state.epoch) {

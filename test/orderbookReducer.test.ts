@@ -95,5 +95,49 @@ describe("local order book reducer", () => {
 
     expect(applyMarketUpdate(state, resolution)).toBe("applied");
     expect(buildBookSnapshot(state).bids).toEqual([]);
+    expect(state.closed).toBe(true);
+    expect(applyMarketUpdate(state, orderUpdate(13n))).toBe("ignored");
+  });
+
+  it("closes a resolved epoch even when earlier messages were missed", () => {
+    const state = createLocalOrderBookState(1n);
+    installBookSnapshot(state, snapshot());
+    applyMarketUpdate(state, orderUpdate(12n));
+
+    expect(
+      applyMarketUpdate(state, {
+        type: "resolution",
+        assetId: 1n,
+        epoch: 2n,
+        seqId: 20n,
+        data: {},
+      } as any),
+    ).toBe("applied");
+
+    expect(state.closed).toBe(true);
+    expect(state.buffered).toEqual([]);
+  });
+
+  it("keeps a retired epoch closed when its snapshot resets to sequence zero", () => {
+    const state = createLocalOrderBookState(1n);
+    installBookSnapshot(state, snapshot());
+    applyMarketUpdate(state, {
+      type: "resolution",
+      assetId: 1n,
+      epoch: 2n,
+      seqId: 12n,
+      data: {},
+    } as any);
+    state.buffered.push(orderUpdate(11n));
+
+    expect(installBookSnapshot(state, { ...snapshot(), seqId: 0n })).toBe(true);
+    expect(state.seqId).toBe(0n);
+    expect(state.closed).toBe(true);
+    expect(state.buffered).toEqual([]);
+    expect(buildBookSnapshot(state).bids).toEqual([]);
+
+    expect(installBookSnapshot(state, { ...snapshot(), epoch: 3n, seqId: 0n })).toBe(true);
+    expect(state.closed).toBe(false);
+    expect(applyMarketUpdate(state, { ...orderUpdate(1n), epoch: 3n })).toBe("applied");
   });
 });

@@ -16,7 +16,9 @@ const runAggression = vi.fn().mockResolvedValue(undefined);
 const runAssetEpochCheck = vi.fn().mockResolvedValue({ changed: false, resolved: false });
 const runQuoteMaintenance = vi.fn().mockResolvedValue(undefined);
 const cancelQuotesWhileStale = vi.fn().mockResolvedValue(undefined);
+const cancelQuotesForExpiredEpoch = vi.fn().mockResolvedValue(undefined);
 vi.mock("../src/runtime/loops.js", () => ({
+  cancelQuotesForExpiredEpoch,
   cancelQuotesWhileStale,
   refreshPrivateState,
   runAggression,
@@ -25,7 +27,7 @@ vi.mock("../src/runtime/loops.js", () => ({
 }));
 
 const { runCoordinatorStep } = await import("../src/runtime/coordinator.js");
-const { runMarketDataLoop } = await import("../src/runtime/marketData.js");
+const { resyncBook, runMarketDataLoop } = await import("../src/runtime/marketData.js");
 const { STATE } = await import("../src/runtime/state.js");
 const { RUNTIME_CFG } = await import("../src/runtime/context.js");
 
@@ -56,7 +58,13 @@ beforeEach(() => {
   runAssetEpochCheck.mockClear();
   runQuoteMaintenance.mockClear();
   cancelQuotesWhileStale.mockClear();
+  cancelQuotesForExpiredEpoch.mockClear();
   STATE.fairValue = null;
+  STATE.inventorySeq = null;
+  STATE.resolvedEpoch = null;
+  STATE.expiredEpoch = null;
+  STATE.aggressionBlockedEpoch = null;
+  STATE.pending.clear();
 });
 
 afterEach(() => {
@@ -253,6 +261,127 @@ describe("coordinator step", () => {
     expect(runAggression).not.toHaveBeenCalled();
   });
 
+  it("cancels expired maker quotes and waits for an asset check without placing", async () => {
+    STATE.asset!.expiration = 1_700_000_000n;
+    const stepContext = context();
+
+    const step = runCoordinatorStep(stepContext);
+    await vi.advanceTimersByTimeAsync(0);
+    await step;
+
+    expect(cancelQuotesForExpiredEpoch).toHaveBeenCalledOnce();
+    expect(cancelQuotesWhileStale).not.toHaveBeenCalled();
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+    expect(runAggression).not.toHaveBeenCalled();
+    expect(stepContext.nextQuote).toBe(stepContext.nextEpochCheck);
+  });
+
+  it("ignores the inactive mode's expired timer", async () => {
+    const stepContext = context();
+    stepContext.nextQuote = Date.now() + 60_000;
+    stepContext.nextAggression = 0;
+    let finished = false;
+    const step = runCoordinatorStep(stepContext).then(() => {
+      finished = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(finished).toBe(false);
+
+    stepContext.queue.publish({ type: "oracle-state-changed" });
+    await step;
+    expect(finished).toBe(true);
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { id: 9001n, cursor: 10n, side: "buy", expected: 12_000_000, expectedSeq: 11n },
+    { id: 9001n, cursor: 10n, side: "sell", expected: 8_000_000, expectedSeq: 11n },
+    { id: 9001n, cursor: 11n, side: "buy", expected: 10_000_000, expectedSeq: 11n },
+    { id: 0n, cursor: 10n, side: "buy", expected: 10_000_000, expectedSeq: 10n },
+    { id: undefined, cursor: 10n, side: "buy", expected: 10_000_000, expectedSeq: 10n },
+    { id: 9001n, cursor: null, side: "buy", expected: 10_000_000, expectedSeq: undefined },
+  ])("accounts for a known fill once with its snapshot boundary: %s", async (scenario) => {
+    const stepContext = context();
+    STATE.invBase = 10_000_000;
+    STATE.inventorySeq = scenario.cursor == null ? null : { epoch: 1n, seqId: scenario.cursor };
+    STATE.pending.set("own-order", {
+      id: "own-order",
+      side: scenario.side as "buy" | "sell",
+      price: 400_000,
+      size: 10_000_000,
+      epoch: 1n,
+      account: "account",
+      time: 1,
+    });
+
+    const event = {
+      type: "market-trade",
+      update: {
+        type: "trade",
+        assetId: 1n,
+        epoch: 1n,
+        seqId: 11n,
+        data: {
+          id: scenario.id,
+          orderId: "own-order",
+          fill: 2_000_000n,
+          fillPrice: 400_000n,
+        },
+      },
+    } as any;
+    stepContext.queue.publish(event);
+    stepContext.queue.publish(event);
+
+    refreshPrivateState.mockImplementationOnce(async () => {
+      expect(STATE.invBase).toBe(scenario.expected);
+      expect(STATE.inventorySeq?.seqId).toBe(scenario.expectedSeq);
+    });
+
+    await runCoordinatorStep(stepContext);
+    expect(refreshPrivateState).toHaveBeenCalled();
+  });
+
+  it("forces an immediate epoch check on a resolution notification", async () => {
+    const stepContext = context();
+    STATE.resolvedEpoch = 1n;
+    stepContext.localBook.closed = true;
+    stepContext.queue.publish({ type: "market-resolved", epoch: 1n });
+
+    await runCoordinatorStep(stepContext);
+
+    expect(runAssetEpochCheck).toHaveBeenCalledOnce();
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+    expect(stepContext.bookReady).toBe(false);
+  });
+
+  it("closes and refreshes an epoch when REST reports resolution before WebSocket", async () => {
+    const stepContext = context();
+    stepContext.nextEpochCheck = 0;
+    runAssetEpochCheck.mockImplementationOnce(async () => {
+      STATE.asset = asset(true);
+      return { changed: false, resolved: true };
+    });
+    apiGetBook.mockResolvedValueOnce({
+      assetId: 1n,
+      epoch: 1n,
+      seqId: 0n,
+      ts: 0n,
+      bids: [],
+      asks: [],
+    });
+
+    const step = runCoordinatorStep(stepContext);
+    await vi.advanceTimersByTimeAsync(0);
+    await step;
+
+    expect(apiGetBook).toHaveBeenCalledWith(1n);
+    expect(stepContext.localBook.closed).toBe(true);
+    expect(STATE.resolvedEpoch).toBe(1n);
+    expect(STATE.book).toBeNull();
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+  });
+
   it("runs aggression but not quote maintenance in taker mode", async () => {
     // @ts-ignore
     RUNTIME_CFG.IS_TAKER = true;
@@ -296,4 +425,136 @@ describe("coordinator step", () => {
       expect(runAggression).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("market-data snapshot recovery", () => {
+  function order(seqId: bigint) {
+    return {
+      type: "market",
+      update: {
+        type: "order",
+        assetId: 1n,
+        epoch: 1n,
+        seqId,
+        data: {
+          orderId: `order-${seqId}`,
+          side: "buy",
+          price: 400_000n,
+          size: 1_000_000n,
+          arrivalTime: 1n,
+          epoch: 1n,
+        },
+      },
+    } as any;
+  }
+
+  it("keeps a resolution terminal through an in-flight snapshot and retirement reset", async () => {
+    const stepContext = context();
+    const market = new RuntimeEventQueue();
+    const controller = new AbortController();
+    const task = runMarketDataLoop(stepContext, market, stepContext.queue, controller.signal);
+    let resolveSnapshot!: (value: unknown) => void;
+    apiGetBook.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSnapshot = resolve;
+        }),
+    );
+    const refresh = resyncBook(stepContext.localBook);
+
+    try {
+      market.publish(order(11n));
+      market.publish({
+        type: "market",
+        update: {
+          type: "resolution",
+          assetId: 1n,
+          epoch: 1n,
+          seqId: 12n,
+          data: {},
+        },
+      } as any);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(STATE.resolvedEpoch).toBe(1n);
+      expect(stepContext.localBook.closed).toBe(true);
+      expect(stepContext.localBook.buffered).toEqual([]);
+      expect(stepContext.queue.drain()).toContainEqual({ type: "market-resolved", epoch: 1n });
+
+      resolveSnapshot({ assetId: 1n, epoch: 1n, seqId: 10n, ts: 0n, bids: [], asks: [] });
+      expect(await refresh).toBe(true);
+      expect(STATE.book).toBeNull();
+
+      apiGetBook.mockResolvedValueOnce({
+        assetId: 1n,
+        epoch: 1n,
+        seqId: 0n,
+        ts: 0n,
+        bids: [],
+        asks: [],
+      });
+      expect(await resyncBook(stepContext.localBook)).toBe(true);
+      expect(stepContext.localBook.seqId).toBe(0n);
+      expect(stepContext.localBook.closed).toBe(true);
+
+      STATE.epoch = 2n;
+      STATE.asset = { ...asset(), epoch: 2n };
+      apiGetBook.mockResolvedValueOnce({
+        assetId: 1n,
+        epoch: 2n,
+        seqId: 0n,
+        ts: 0n,
+        bids: [],
+        asks: [],
+      });
+      expect(await resyncBook(stepContext.localBook)).toBe(true);
+      expect(stepContext.localBook.closed).toBe(false);
+      expect(STATE.book?.epoch).toBe(2n);
+    } finally {
+      controller.abort();
+      market.wake();
+      await task;
+    }
+  });
+
+  it("rejects an in-flight snapshot invalidated by a stream sequence regression", async () => {
+    const stepContext = context();
+    const market = new RuntimeEventQueue();
+    const controller = new AbortController();
+    const task = runMarketDataLoop(stepContext, market, stepContext.queue, controller.signal);
+    let resolveSnapshot!: (value: unknown) => void;
+    apiGetBook.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSnapshot = resolve;
+        }),
+    );
+    const refresh = resyncBook(stepContext.localBook);
+
+    try {
+      market.publish(order(12n));
+      market.publish(order(11n));
+      await vi.advanceTimersByTimeAsync(0);
+
+      resolveSnapshot({ assetId: 1n, epoch: 1n, seqId: 10n, ts: 0n, bids: [], asks: [] });
+      expect(await refresh).toBe(false);
+      expect(STATE.book).toBeNull();
+      expect(stepContext.localBook.buffered.map((update) => update.seqId)).toEqual([11n]);
+
+      apiGetBook.mockResolvedValueOnce({
+        assetId: 1n,
+        epoch: 1n,
+        seqId: 10n,
+        ts: 0n,
+        bids: [],
+        asks: [],
+      });
+      expect(await resyncBook(stepContext.localBook)).toBe(true);
+      expect(STATE.book?.seqId).toBe(11n);
+    } finally {
+      controller.abort();
+      market.wake();
+      await task;
+    }
+  });
 });

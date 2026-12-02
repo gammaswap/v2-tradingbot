@@ -154,19 +154,19 @@ Clients do not need to send application-level `{ "type": "pong" }` messages.
 const ws = new WebSocket("ws://127.0.0.1:8082");
 
 ws.addEventListener("open", () => {
-  ws.send(JSON.stringify({ type: "subscribe", symbolId: "1" }));
+    ws.send(JSON.stringify({ type: "subscribe", symbolId: "1" }));
 });
 
 ws.addEventListener("message", (event) => {
-  const message = JSON.parse(event.data);
+    const message = JSON.parse(event.data);
 
-  if (message.type === "price") {
-    console.log("price update", message.symbolId, message.price, message.ts);
-  }
+    if (message.type === "price") {
+        console.log("price update", message.symbolId, message.price, message.ts);
+    }
 });
 
 ws.addEventListener("close", (event) => {
-  console.log("closed", event.code, event.reason);
+    console.log("closed", event.code, event.reason);
 });
 ```
 
@@ -182,22 +182,22 @@ const websocketUrl = process.env.ORACLE_FEED_WS_URL || "ws://127.0.0.1:8082";
 const ws = new WebSocket(websocketUrl);
 
 ws.on("open", () => {
-  ws.send(JSON.stringify({ type: "subscribe", symbolId }));
+    ws.send(JSON.stringify({ type: "subscribe", symbolId }));
 });
 
 ws.on("message", (message) => {
-  console.log(message.toString());
+    console.log(message.toString());
 });
 
 ws.on("ping", () => {
-  console.log("ping received");
+    console.log("ping received");
 });
 
 ws.on("error", (error) => {
-  console.error(error);
+    console.error(error);
 });
 
 ws.on("close", () => {
-  console.log("connection closed");
+    console.log("connection closed");
 });
 ```

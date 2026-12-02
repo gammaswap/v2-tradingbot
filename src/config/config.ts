@@ -48,7 +48,7 @@ function envApiUrl(): string {
     }
   }
 
-  return "https://exchange-api.gammaswap.com/api";
+  return "https://external-api.gammaswap.com/api";
 }
 
 function envBool(name: string, def: boolean): boolean {
@@ -367,7 +367,7 @@ function buildConfig() {
     ),
     EXCHANGE_ADDRESS: envStr("EXCHANGE_ADDRESS", ""),
 
-    ORDERBOOK_WS_URL: envStr("ORDERBOOK_WS_URL", "wss://exchange-api.gammaswap.com/ws/"),
+    ORDERBOOK_WS_URL: envStr("ORDERBOOK_WS_URL", "wss://external-api.gammaswap.com/ws/"),
     // Maximum age, in milliseconds, for the last usable order-book update.
     // The strategy compares the current time with STATE.bookUpdatedAtMs. If
     // the book is older than this threshold, it is considered stale and the
@@ -375,7 +375,7 @@ function buildConfig() {
     BOOK_STALE_MS: envNum("BOOK_STALE_MS", 45000),
 
     // ===============Fair Value Parameters===============
-    ORACLE_FEED_WS_URL: envStr("ORACLE_FEED_WS_URL", "wss://exchange-api.gammaswap.com/oracle-ws/"),
+    ORACLE_FEED_WS_URL: envStr("ORACLE_FEED_WS_URL", "wss://oracle-api.gammaswap.com/ws/"),
     // Estimate of probability of contract winning based on Black-Scholes model
     // Fair-value model:
     //   tau = expiresInSec / secondsPerYear
