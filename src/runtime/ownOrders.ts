@@ -1,0 +1,209 @@
+import type { WebSocketMarketUpdate } from "@gammaswap/v2-exchange-sdk";
+import type { ApiPendingResponse, PendingOrder } from "../utils/types.js";
+import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
+import { getOrderKey } from "../utils/utils.js";
+import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE } from "./context.js";
+
+export type TrackedOwnOrder = {
+  order: PendingOrder;
+  status: "submitted" | "open" | "filled" | "cancelled" | "closed";
+  seqId: bigint | null;
+  submissionPending: boolean;
+};
+
+export type OwnOrderTrackingState = {
+  epoch: bigint | null;
+  // Order quantities have their own boundary, independent of inventorySeq.
+  seqId: bigint | null;
+  orders: Map<string, TrackedOwnOrder>;
+};
+
+export type OwnOrderUpdateResult = {
+  order: TrackedOwnOrder;
+  changed: boolean;
+  needsReconciliation: boolean;
+};
+
+function currentTracking(): OwnOrderTrackingState {
+  const tracking = STATE.ownOrders;
+  if (tracking.epoch !== STATE.epoch) {
+    tracking.epoch = STATE.epoch;
+    tracking.seqId = null;
+    tracking.orders.clear();
+    STATE.pending.clear();
+    STATE.pendingBuys.clear();
+    STATE.pendingSells.clear();
+  }
+  return tracking;
+}
+
+function isClosed(order: TrackedOwnOrder): boolean {
+  return order.status !== "submitted" && order.status !== "open";
+}
+
+function removePendingOrder(id: string): void {
+  const previous = STATE.pending.get(id);
+  if (!previous) return;
+  const tree = previous.side === "buy" ? STATE.pendingBuys : STATE.pendingSells;
+  tree.delete(getOrderKey(previous));
+  STATE.pending.delete(id);
+}
+
+function publishPendingOrder(tracked: TrackedOwnOrder): void {
+  const order = tracked.order;
+  removePendingOrder(order.id);
+  if (tracked.status !== "open") return;
+  STATE.pending.set(order.id, order);
+  const tree = order.side === "buy" ? STATE.pendingBuys : STATE.pendingSells;
+  tree.set(getOrderKey(order), order);
+}
+
+/** Register the deterministic hash before POST, without assuming the order was accepted. */
+export function registerOwnOrder(order: PendingOrder): TrackedOwnOrder | null {
+  if (order.epoch !== STATE.epoch) return null;
+  const tracking = currentTracking();
+  const existing = tracking.orders.get(order.id);
+  if (existing) {
+    // A retry of the same signed order must not reset fills or terminal state.
+    existing.submissionPending = true;
+    return existing;
+  }
+  const tracked: TrackedOwnOrder = {
+    order: { ...order },
+    status: "submitted",
+    seqId: null,
+    submissionPending: true,
+  };
+  tracking.orders.set(order.id, tracked);
+  return tracked;
+}
+
+/** HTTP completion releases retention; it does not overwrite WebSocket order state. */
+export function finishOwnOrderSubmission(orderId: string, rejected = false): void {
+  const tracking = STATE.ownOrders;
+  if (tracking.epoch !== STATE.epoch) return;
+  const tracked = tracking.orders.get(orderId);
+  if (!tracked) return;
+  tracked.submissionPending = false;
+  if (rejected && tracked.status === "submitted") tracking.orders.delete(orderId);
+}
+
+/**
+ * Consume ordered market events after stream continuity has been checked by the caller.
+ * Return ownership even for snapshot-covered events: inventory has a separate boundary.
+ * This component only maintains orders; the caller handles inventory and notifications.
+ */
+export function applyOwnOrderUpdate(update: WebSocketMarketUpdate): OwnOrderUpdateResult | null {
+  if (
+    update.assetId !== BigInt(CFG.ASSET_ID) ||
+    update.epoch !== STATE.epoch ||
+    update.type === "resolution"
+  ) {
+    return null;
+  }
+  const tracking = currentTracking();
+  const id = update.type === "cancel" ? update.data.cancelId : update.data.orderId;
+  const tracked = tracking.orders.get(id);
+  if (!tracked) return null;
+
+  const result: OwnOrderUpdateResult = {
+    order: tracked,
+    changed: false,
+    needsReconciliation: update.type === "trade" && update.data.id == null,
+  };
+  if (tracking.seqId != null && update.seqId <= tracking.seqId) {
+    if (tracked.status === "submitted") {
+      // The event proves acceptance, and the newer order view already shows it absent.
+      tracked.order = { ...tracked.order, size: 0 };
+      tracked.status = "closed";
+      tracked.seqId = tracking.seqId;
+      return { ...result, changed: true };
+    }
+    return result;
+  }
+  if (isClosed(tracked)) return result;
+
+  if (update.type === "order") {
+    const size = protocolValueToSafeNumber(update.data.size, "own order size");
+    if (size <= 0) return { ...result, needsReconciliation: true };
+    tracked.order = {
+      ...tracked.order,
+      size,
+      price: protocolValueToSafeNumber(update.data.price, "own order price"),
+      time: protocolValueToSafeNumber(update.data.arrivalTime, "own order arrival time"),
+    };
+    tracked.status = "open";
+  } else if (update.type === "trade") {
+    const fill = protocolValueToSafeNumber(update.data.fill, "own order fill");
+    if (fill <= 0 || fill > tracked.order.size) {
+      return { ...result, needsReconciliation: true };
+    }
+    tracked.order = { ...tracked.order, size: tracked.order.size - fill };
+    tracked.status = tracked.order.size > 0 ? "open" : "filled";
+  } else {
+    tracked.order = { ...tracked.order, size: 0 };
+    tracked.status = "cancelled";
+  }
+
+  tracked.seqId = update.seqId;
+  tracking.seqId = update.seqId;
+  publishPendingOrder(tracked);
+  return { ...result, changed: true };
+}
+
+/** Reconcile order quantities without allowing an older snapshot to undo newer events. */
+export function reconcileOwnOrderSnapshot(snapshot: ApiPendingResponse): boolean {
+  if (snapshot.assetId !== BigInt(CFG.ASSET_ID) || snapshot.epoch !== STATE.epoch) {
+    return false;
+  }
+  const tracking = currentTracking();
+  if (tracking.seqId != null && snapshot.seqId < tracking.seqId) return false;
+
+  const present = new Set<string>();
+  STATE.pending.clear();
+  STATE.pendingBuys.clear();
+  STATE.pendingSells.clear();
+  for (const [orders, side] of [
+    [snapshot.buys, "buy"],
+    [snapshot.sells, "sell"],
+  ] as const) {
+    for (const order of orders) {
+      const tracked = tracking.orders.get(order.id) ?? {
+        order,
+        status: "open",
+        seqId: snapshot.seqId,
+        submissionPending: false,
+      };
+      tracked.order = { ...order, side, epoch: snapshot.epoch };
+      tracked.status = "open";
+      tracked.seqId = snapshot.seqId;
+      tracking.orders.set(order.id, tracked);
+      present.add(order.id);
+      publishPendingOrder(tracked);
+    }
+  }
+
+  for (const [id, tracked] of tracking.orders) {
+    if (present.has(id)) continue;
+    if (tracked.status === "open") {
+      // Absence proves closure, but does not distinguish a fill from cancellation.
+      tracked.order = { ...tracked.order, size: 0 };
+      tracked.status = "closed";
+      tracked.seqId = snapshot.seqId;
+    }
+    const inventory = STATE.inventorySeq;
+    if (
+      isClosed(tracked) &&
+      !tracked.submissionPending &&
+      tracked.seqId != null &&
+      snapshot.seqId >= tracked.seqId &&
+      inventory?.epoch === snapshot.epoch &&
+      inventory.seqId >= tracked.seqId
+    ) {
+      // Both snapshots cover queued fills, and the submission no longer needs this identity.
+      tracking.orders.delete(id);
+    }
+  }
+  tracking.seqId = snapshot.seqId;
+  return true;
+}

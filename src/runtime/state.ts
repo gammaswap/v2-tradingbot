@@ -1,6 +1,7 @@
 import { CFG } from "../config/config.js";
 import { decodeAssetId, getSymbolIdFromAssetId } from "../utils/assetIdUtils.js";
 import type { Asset, BookSnapshot, PendingOrder, OrderKey } from "../utils/types.js";
+import type { OwnOrderTrackingState } from "./ownOrders.js";
 import { TreeMap } from "data-structure-typed";
 
 function compareSellOrderKeys(a: OrderKey, b: OrderKey): number {
@@ -39,6 +40,7 @@ export type RuntimeState = {
   pendingBuys: TreeMap<OrderKey, PendingOrder>;
   pendingSells: TreeMap<OrderKey, PendingOrder>;
   localOrderTs: Map<string, number>;
+  ownOrders: OwnOrderTrackingState;
   accountBalance: number;
   baseBal: number;
   invBase: number;
@@ -90,6 +92,7 @@ export function createInitialState(config = CFG): RuntimeState {
     pendingBuys: new TreeMap([], { comparator: compareBuyOrderKeys }),
     pendingSells: new TreeMap([], { comparator: compareSellOrderKeys }),
     localOrderTs: new Map(),
+    ownOrders: { epoch: null, seqId: null, orders: new Map() },
     accountBalance: 0,
     baseBal: 0,
     invBase: 0,
