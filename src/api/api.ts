@@ -1,13 +1,21 @@
 import { isAddress, type Wallet, ZeroAddress, ZeroHash } from "ethers";
 import {
+  buildOrder,
   createExchangeClient,
   createInfoClient,
+  getDefaultExchangeContracts,
+  getExchangeDomain,
+  hashFillOrderJS,
   OrderSide,
+  parsePriceInput,
+  parseSizeInput,
+  SignatureType,
   TimeInForce,
   type ExchangeClient,
   type ExchangeContractsInput,
   type FetchLike,
   type HttpResult,
+  type PlaceOrderInput,
 } from "@gammaswap/v2-exchange-sdk";
 import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE, type Side } from "../runtime/context.js";
 import type {
@@ -354,6 +362,31 @@ export async function apiLastResolutionPrice(): Promise<ApiResolutionPriceRespon
   return normalizeResolutionPrice(data);
 }
 
+function calculateOrderHash(wallet: Wallet, input: PlaceOrderInput): string {
+  if (input.nonce == null) {
+    throw new Error("An explicit nonce is required for the onPrepared callback");
+  }
+  const contracts =
+    getConfiguredContracts() ?? getDefaultExchangeContracts(CFG.CHAIN_ID.toString());
+  if (!contracts) throw new Error(`No exchange contracts configured for chain ${CFG.CHAIN_ID}`);
+
+  const order = buildOrder({
+    assetId: input.assetId,
+    epoch: input.epoch,
+    side: input.side,
+    price: parsePriceInput(input.price),
+    size: parseSizeInput(input.size),
+    timeInForce: input.timeInForce ?? TimeInForce.GTC,
+    nonce: input.nonce,
+    signer: wallet.address,
+    signatureType: SignatureType.EOA,
+    sender: wallet.address,
+    approvalNonce: 0n,
+  });
+  return hashFillOrderJS(order, getExchangeDomain(CFG.CHAIN_ID, contracts.exchange));
+}
+
+/** Calls onPrepared synchronously before submission; the callback requires an explicit nonce. */
 export async function apiSendOrder(
   wallet: Wallet,
   order: {
@@ -364,10 +397,11 @@ export async function apiSendOrder(
     tif?: 0n | 1n | 2n | 3n;
     nonce?: bigint;
   },
+  onPrepared?: (orderHash: string) => void,
 ) {
   assertProtocolOrder(order.side, order.size, order.price);
   const client = getExchangeClient(wallet);
-  const res = await client.placeOrder({
+  const input = {
     assetId: CFG.ASSET_ID,
     epoch: order.epoch.toString(),
     side: order.side === "buy" ? OrderSide.BUY : OrderSide.SELL,
@@ -375,7 +409,9 @@ export async function apiSendOrder(
     size: protocolAmountToSdkInput(order.size),
     timeInForce: order.tif ?? TimeInForce.GTC,
     ...(order.nonce == null ? {} : { nonce: order.nonce }),
-  });
+  };
+  if (onPrepared) onPrepared(calculateOrderHash(wallet, input));
+  const res = await client.placeOrder(input);
 
   logger.debug("signedOrderMessage:", res.request);
   return res;
@@ -414,6 +450,7 @@ export async function apiClaim(wallet: Wallet, epoch: bigint | number) {
   return res;
 }
 
+/** Calls onPrepared before submission with the replacement order hash, not the command hash. */
 export async function apiCancelReplaceOrder(
   wallet: Wallet,
   input: {
@@ -427,10 +464,11 @@ export async function apiCancelReplaceOrder(
     nonce: bigint;
     replacementNonce: bigint;
   },
+  onPrepared?: (orderHash: string) => void,
 ) {
   assertProtocolOrder(input.side, input.size, input.price);
   const client = getExchangeClient(wallet);
-  const res = await client.cancelReplaceOrder({
+  const orderInput = {
     assetId: CFG.ASSET_ID,
     epoch: input.epoch.toString(),
     cancelOrderHash: input.orderHash,
@@ -441,7 +479,11 @@ export async function apiCancelReplaceOrder(
     allOrNothing: input.allOrNothing ?? false,
     nonce: input.nonce,
     replacementNonce: input.replacementNonce,
-  });
+  };
+  if (onPrepared) {
+    onPrepared(calculateOrderHash(wallet, { ...orderInput, nonce: input.replacementNonce }));
+  }
+  const res = await client.cancelReplaceOrder(orderInput);
 
   logger.debug("signedCancelReplaceMessage:", res.request);
   return res;
