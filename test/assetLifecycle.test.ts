@@ -21,8 +21,7 @@ function dependencies() {
   return {
     getClaimable: vi.fn().mockResolvedValue(0n),
     claim: vi.fn().mockResolvedValue(undefined),
-    hasPendingOrders: vi.fn().mockResolvedValue(false),
-    cancelAllOrders: vi.fn().mockResolvedValue(undefined),
+    retainUnresolvedEpoch: vi.fn(),
     refreshFairValue: vi.fn(),
     markResolved: vi.fn(),
   };
@@ -71,6 +70,7 @@ describe("asset lifecycle reconciliation", () => {
     const state = createInitialState();
     state.epoch = 4n;
     const deps = dependencies();
+    state.resolvedEpoch = 4n;
     deps.getClaimable.mockResolvedValue(1n);
     const current = asset(5n);
 
@@ -85,22 +85,23 @@ describe("asset lifecycle reconciliation", () => {
     expect(deps.refreshFairValue).toHaveBeenCalledOnce();
   });
 
-  it("does not advance while pending orders require cleanup", async () => {
+  it("advances while retaining an unresolved epoch for settlement", async () => {
     const state = createInitialState();
     state.epoch = 4n;
     const deps = dependencies();
-    deps.hasPendingOrders.mockResolvedValue(true);
 
     const result = await reconcileAssetEpoch(state, asset(5n), {} as never, deps);
 
-    expect(result.changed).toBe(false);
-    expect(state.epoch).toBe(4n);
-    expect(deps.cancelAllOrders).toHaveBeenCalledOnce();
+    expect(result.changed).toBe(true);
+    expect(state.epoch).toBe(5n);
+    expect(deps.retainUnresolvedEpoch).toHaveBeenCalledOnce();
+    expect(deps.getClaimable).not.toHaveBeenCalled();
   });
 
   it("skips a losing position when the claimable amount is zero", async () => {
     const state = createInitialState();
     state.epoch = 4n;
+    state.resolvedEpoch = 4n;
     const deps = dependencies();
 
     const result = await reconcileAssetEpoch(state, asset(5n), {} as never, deps);
@@ -113,6 +114,7 @@ describe("asset lifecycle reconciliation", () => {
   it("continues when claimability lookup fails", async () => {
     const state = createInitialState();
     state.epoch = 4n;
+    state.resolvedEpoch = 4n;
     const deps = dependencies();
     deps.getClaimable.mockRejectedValue(new Error("claimability unavailable"));
 

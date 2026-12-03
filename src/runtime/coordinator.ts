@@ -177,7 +177,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   if (epochCheckTime >= context.nextEpochCheck) {
     const epochBefore = STATE.epoch;
     try {
-      const epochStatus = await runAssetEpochCheck(wallet);
+      const epochStatus = await runAssetEpochCheck(wallet, context.privateStream);
       context.assetReady = true;
       const newlyResolved =
         !localBook.closed &&
@@ -277,6 +277,9 @@ function processEvents(
     } else if (event.type === "market-resolved" && event.epoch === STATE.epoch) {
       needsResync = true;
       resolved = true;
+    } else if (event.type === "market-resolved" && STATE.settlingEpochs.has(event.epoch)) {
+      resolved = true;
+      ownTradeOccurred = true;
     } else if (event.type === "oracle-state-changed") {
       oracleChanged = true;
     } else if (
@@ -285,6 +288,8 @@ function processEvents(
       event.update.epoch === STATE.epoch
     ) {
       tradeOccurred = true;
+    } else if (event.type === "own-order-changed" && STATE.settlingEpochs.has(event.epoch)) {
+      ownTradeOccurred ||= event.trade;
     } else if (event.type === "own-order-changed" && event.epoch === STATE.epoch) {
       tradeOccurred = true;
       ownTradeOccurred ||= event.trade;

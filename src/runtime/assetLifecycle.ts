@@ -8,8 +8,7 @@ const logger = new Logger("reconciliation");
 export type AssetLifecycleDependencies = {
   getClaimable(epoch: bigint): Promise<bigint>;
   claim(wallet: Wallet, epoch: bigint): Promise<unknown>;
-  hasPendingOrders(): Promise<boolean>;
-  cancelAllOrders(wallet: Wallet, startingEpoch?: bigint): Promise<void>;
+  retainUnresolvedEpoch(): void;
   refreshFairValue(): void;
   markResolved(): void;
 };
@@ -41,7 +40,13 @@ export async function reconcileAssetEpoch(
   }
 
   const previousEpoch = state.epoch;
-  for (let epoch = previousEpoch; epoch < currentAsset.epoch; epoch++) {
+  const resolved = state.resolvedEpoch === previousEpoch || state.asset?.isResolved === true;
+  // An overlapping epoch can still fill. Defer its claim until resolution is confirmed.
+  for (
+    let epoch = resolved ? previousEpoch : previousEpoch + 1n;
+    epoch < currentAsset.epoch;
+    epoch++
+  ) {
     try {
       // The exchange calculates whether the account has a winning,
       // unclaimed position, so a separate position lookup is redundant.
@@ -57,11 +62,7 @@ export async function reconcileAssetEpoch(
     }
   }
 
-  if (await deps.hasPendingOrders()) {
-    await deps.cancelAllOrders(wallet, currentAsset.epoch);
-    return { changed: false, resolved: currentAsset.isResolved };
-  }
-
+  if (!resolved) deps.retainUnresolvedEpoch();
   state.epoch = currentAsset.epoch;
   state.asset = currentAsset;
   deps.refreshFairValue();

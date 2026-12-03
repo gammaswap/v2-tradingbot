@@ -1,16 +1,20 @@
+import type { EpochOrderState } from "./state.js";
 import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE } from "./context.js";
 import type { ApiPositionResponse } from "../utils/types.js";
 import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
 
-export function applyPositionSnapshot(position: ApiPositionResponse): boolean {
-  if (position.assetId !== BigInt(CFG.ASSET_ID) || position.epoch !== STATE.epoch) {
+export function applyPositionSnapshot(
+  position: ApiPositionResponse,
+  state: EpochOrderState = STATE,
+): boolean {
+  if (position.assetId !== BigInt(CFG.ASSET_ID) || position.epoch !== state.epoch) {
     return false;
   }
 
   const closed =
-    STATE.resolvedEpoch === position.epoch ||
-    (STATE.asset?.epoch === position.epoch && STATE.asset.isResolved);
-  const current = STATE.inventorySeq;
+    state.resolvedEpoch === position.epoch ||
+    (state.asset?.epoch === position.epoch && state.asset.isResolved);
+  const current = state.inventorySeq;
 
   if (
     !closed &&
@@ -23,8 +27,8 @@ export function applyPositionSnapshot(position: ApiPositionResponse): boolean {
   }
 
   const size = protocolValueToSafeNumber(position.size, "position size");
-  STATE.invBase = position.side ? -size : size;
-  STATE.inventorySeq =
+  state.invBase = position.side ? -size : size;
+  state.inventorySeq =
     !closed && position.bookSeqId != null
       ? { epoch: position.epoch, seqId: position.bookSeqId }
       : null;

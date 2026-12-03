@@ -1,5 +1,6 @@
 import type { WebSocketMarketUpdate } from "@gammaswap/v2-exchange-sdk";
-import { processOwnMarketUpdate } from "./ownOrders.js";
+import { processOwnMarketUpdate, resolveOwnOrderEpoch } from "./ownOrders.js";
+import type { SettlingEpoch, EpochOrderState } from "./state.js";
 import { apiGetBook } from "../api/api.js";
 import { RUNTIME_STATE as STATE } from "./context.js";
 import { RuntimeEventQueue } from "./events.js";
@@ -29,8 +30,12 @@ export type PrivateStream = {
   buffered: WebSocketMarketUpdate[];
 };
 
-function publishOwnUpdate(update: WebSocketMarketUpdate, trading: RuntimeEventQueue): boolean {
-  const effect = processOwnMarketUpdate(update);
+function publishOwnUpdate(
+  update: WebSocketMarketUpdate,
+  trading: RuntimeEventQueue,
+  state?: EpochOrderState,
+): boolean {
+  const effect = processOwnMarketUpdate(update, state);
   if (effect === "changed") {
     trading.publish({
       type: "own-order-changed",
@@ -39,6 +44,25 @@ function publishOwnUpdate(update: WebSocketMarketUpdate, trading: RuntimeEventQu
     });
   }
   return effect !== "recover";
+}
+
+function applySettlingUpdate(
+  previous: SettlingEpoch,
+  update: WebSocketMarketUpdate,
+  trading: RuntimeEventQueue,
+): void {
+  if (previous.state.resolvedEpoch === update.epoch) return;
+  if (update.type === "resolution") {
+    resolveOwnOrderEpoch(previous.state);
+    trading.publish({ type: "market-resolved", epoch: update.epoch });
+    return;
+  }
+  if (previous.streamSeq == null || update.seqId <= previous.streamSeq) return;
+  if (update.seqId !== previous.streamSeq + 1n) {
+    previous.streamSeq = null;
+    return;
+  }
+  previous.streamSeq = publishOwnUpdate(update, trading, previous.state) ? update.seqId : null;
 }
 
 /** Bridge independently tagged HTTP snapshots to the live stream before enabling placements. */
@@ -137,7 +161,7 @@ export async function runMarketDataLoop(
   signal: AbortSignal,
 ): Promise<void> {
   const book = context.localBook;
-  let lastStreamSeq: bigint | null = null;
+  let lastUpdate: WebSocketMarketUpdate | null = null;
 
   const invalidate = (reason: string, notify: boolean) => {
     context.privateStream.seqId = null;
@@ -163,11 +187,20 @@ export async function runMarketDataLoop(
       }
       if (event.type === "market-disconnected" || event.type === "market-resync") {
         if (event.type === "market-disconnected") context.privateStream.disconnected = true;
-        lastStreamSeq = null;
+        for (const previous of STATE.settlingEpochs.values()) previous.streamSeq = null;
+        lastUpdate = null;
         invalidate(event.type === "market-resync" ? event.reason : "orderbook disconnected", true);
         continue;
       }
       if (event.type !== "market") continue;
+
+      const update = event.update;
+      if (update.assetId !== book.assetId) continue;
+      if (update.epoch !== STATE.epoch) {
+        const previous = STATE.settlingEpochs.get(update.epoch);
+        if (previous) applySettlingUpdate(previous, update, trading);
+        continue;
+      }
 
       if (book.epoch !== STATE.epoch) {
         invalidate("asset epoch changed", !book.needsResync);
@@ -176,11 +209,9 @@ export async function runMarketDataLoop(
         book.seqId = null;
         book.closed = false;
         book.buffered = [];
-        lastStreamSeq = null;
+        lastUpdate = null;
       }
 
-      const update = event.update;
-      if (update.assetId !== book.assetId || update.epoch !== STATE.epoch) continue;
       if (context.privateStream.disconnected) {
         context.privateStream.disconnected = false;
         invalidate("orderbook subscription resumed", true);
@@ -191,7 +222,7 @@ export async function runMarketDataLoop(
         context.privateStream.seqId = null;
         context.privateStream.buffered = [];
         applyMarketUpdate(book, update);
-        STATE.resolvedEpoch = update.epoch;
+        resolveOwnOrderEpoch();
         context.bookReady = false;
         STATE.book = null;
         book.needsResync = true;
@@ -199,10 +230,10 @@ export async function runMarketDataLoop(
         continue;
       }
 
-      if (lastStreamSeq != null && update.seqId < lastStreamSeq) {
+      if (lastUpdate?.epoch === update.epoch && update.seqId < lastUpdate.seqId) {
         invalidate("orderbook sequence regressed", true);
       }
-      lastStreamSeq = update.seqId;
+      lastUpdate = update;
 
       const stream = context.privateStream;
       if (stream.seqId != null && update.seqId > stream.seqId + 1n) {

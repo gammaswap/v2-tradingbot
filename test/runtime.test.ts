@@ -6,6 +6,7 @@ import { HttpResponseError } from "@gammaswap/v2-exchange-sdk";
 import type { ApiAssetResponse, PendingOrder } from "../src/utils/types.js";
 
 const apiGetAsset = vi.fn();
+const apiGetAssetAtEpoch = vi.fn();
 const apiGetBalance = vi.fn();
 const apiGetPending = vi.fn();
 const apiGetPosition = vi.fn();
@@ -17,6 +18,7 @@ const apiCancelReplaceOrder = vi.fn();
 
 vi.mock("../src/api/api.js", () => ({
   apiGetAsset,
+  apiGetAssetAtEpoch,
   apiGetBalance,
   apiGetPending,
   apiGetPosition,
@@ -81,6 +83,8 @@ beforeEach(() => {
   STATE.resolvedEpoch = null;
   STATE.expiredEpoch = null;
   STATE.aggressionBlockedEpoch = null;
+  STATE.settlingEpochs.clear();
+  apiGetAssetAtEpoch.mockReset().mockResolvedValue(asset(4n, { isResolved: true }));
   apiGetAsset.mockReset();
   apiGetBalance.mockReset();
   apiGetPending.mockReset();
@@ -151,6 +155,7 @@ describe("asset epoch lifecycle", () => {
   });
 
   it("moves to the API-provided next epoch and claims the previous position", async () => {
+    STATE.resolvedEpoch = 4n;
     apiGetAsset.mockResolvedValue(
       asset(5n, {
         strikePrice: 700_000n,
@@ -181,25 +186,251 @@ describe("asset epoch lifecycle", () => {
     const result = await promise;
 
     expect(result).toEqual({ changed: true, resolved: false });
-    expect(apiGetPending).toHaveBeenCalledWith(expect.any(String), 4n);
+    expect(apiGetPending).not.toHaveBeenCalled();
     expect(apiCancelOrder).not.toHaveBeenCalled();
     expect(STATE.epoch).toBe(5n);
   });
 
-  it("cancels before advancing when this asset still has resting orders", async () => {
+  it("advances with old resting orders and cancels only the still-unresolved epoch", async () => {
+    const bot = createBotContext({ ASSET_ID: "123" });
+    Object.assign(bot.state, { epoch: 4n, asset: asset(4n), expiredEpoch: 4n });
+    const intent = bot.orderIntents.getOrCreate({
+      kind: "place",
+      assetId: "123",
+      epoch: 4n,
+      slot: "old",
+      side: "buy",
+      price: 10,
+      size: 1,
+    });
+    const next = bot.orderIntents.getOrCreate({
+      kind: "cancel",
+      assetId: "123",
+      epoch: 5n,
+      slot: "new",
+      targetOrderHash: "new",
+    });
     apiGetAsset.mockResolvedValue(asset(5n));
-    apiGetClaimable.mockResolvedValue({ claimable: 0n });
-    apiGetBalance.mockResolvedValue({ pending: 0n });
-    apiGetPending
-      .mockResolvedValueOnce({ buys: [{ id: "order" }], sells: [] })
-      .mockResolvedValue({ buys: [], sells: [] });
+    apiGetAssetAtEpoch
+      .mockResolvedValueOnce(asset(4n))
+      .mockResolvedValue(asset(4n, { isResolved: true }));
+    apiGetPending.mockResolvedValue({
+      assetId: 123n,
+      epoch: 4n,
+      seqId: 1n,
+      buys: [{ id: "resting", epoch: 4n, side: "buy", price: 10, size: 1, time: 1 }],
+      sells: [],
+    });
+    apiGetPosition.mockResolvedValue({
+      assetId: 123n,
+      epoch: 4n,
+      bookSeqId: 1n,
+      size: 0n,
+      side: false,
+    });
+    apiGetClaimable.mockResolvedValue({ claimable: 1n });
+    const wallet = {} as never;
+    const check = () => runWithBotContext(bot, () => runAssetEpochCheck(wallet));
+    expect((await check()).changed).toBe(true);
+    expect(bot.state.epoch).toBe(5n);
+    expect(bot.orderIntents.getOutstanding()).toContain(intent);
+    expect(apiCancelOrder.mock.calls).toEqual([[wallet, 4n, ZeroHash]]);
+    expect(apiClaim).not.toHaveBeenCalled();
+    await check();
+    expect(apiCancelOrder).toHaveBeenCalledTimes(1);
+    expect(bot.state.settlingEpochs.size).toBe(0);
+    expect(bot.orderIntents.getOutstanding()).toEqual([next]);
+    expect(apiClaim).toHaveBeenCalledWith(wallet, 4n);
+  });
 
-    const promise = runAssetEpochCheck({} as never);
-    await vi.runAllTimersAsync();
-    const result = await promise;
+  it.each([false, true])(
+    "accounts for late fills and resolution in the old epoch only (stream gap=%s)",
+    async (gap) => {
+      const bot = createBotContext({ ASSET_ID: "123" });
+      const oldOrder: PendingOrder = {
+        id: "old-order",
+        epoch: 4n,
+        side: "buy",
+        price: 400_000,
+        size: 10,
+        account: "me",
+        time: 1,
+      };
+      Object.assign(bot.state, {
+        epoch: 4n,
+        asset: asset(4n),
+        invBase: 3,
+        inventorySeq: { epoch: 4n, seqId: 10n },
+      });
+      const snapshot = {
+        assetId: 123n,
+        epoch: 4n,
+        seqId: 10n,
+        ts: 1n,
+        buys: [oldOrder],
+        sells: [],
+      };
+      const { reconcileOwnOrderSnapshot } = await import("../src/runtime/ownOrders.js");
+      runWithBotContext(bot, () => reconcileOwnOrderSnapshot(snapshot));
+      const oldIntent = bot.orderIntents.getOrCreate({
+        kind: "place",
+        assetId: "123",
+        epoch: 4n,
+        slot: "unknown",
+        side: "buy",
+        price: 500_000,
+        size: 1,
+      });
+      const newIntent = bot.orderIntents.getOrCreate({
+        kind: "place",
+        assetId: "123",
+        epoch: 5n,
+        slot: "new",
+        side: "buy",
+        price: 500_000,
+        size: 1,
+      });
 
-    expect(result).toEqual({ changed: false, resolved: false });
-    expect(STATE.epoch).toBe(4n);
+      const stream = {
+        seqId: 10n as bigint | null,
+        requiredSnapshotSeq: 0n,
+        buffered: [],
+        disconnected: false,
+      };
+      apiGetAsset.mockResolvedValue(asset(5n));
+      apiGetAssetAtEpoch.mockResolvedValue(asset(4n));
+      apiGetPending.mockResolvedValue(snapshot);
+      await runWithBotContext(bot, () => runAssetEpochCheck({} as never, stream));
+      const previous = bot.state.settlingEpochs.get(4n)!;
+      bot.state.invBase = 55;
+      bot.state.inventorySeq = { epoch: 5n, seqId: 1n };
+      const localBook = createLocalOrderBookState(123n);
+      installBookSnapshot(localBook, {
+        assetId: 123n,
+        epoch: 5n,
+        seqId: 1n,
+        ts: 1n,
+        bids: [],
+        asks: [],
+      });
+      const market = new RuntimeEventQueue();
+      const trading = new RuntimeEventQueue();
+      const controller = new AbortController();
+      const marketTask = runWithBotContext(bot, () =>
+        runMarketDataLoop(
+          { localBook, bookReady: true, privateStream: stream },
+          market,
+          trading,
+          controller.signal,
+        ),
+      );
+      try {
+        const trade = {
+          type: "market",
+          update: {
+            type: "trade",
+            assetId: 123n,
+            epoch: 4n,
+            seqId: gap ? 12n : 11n,
+            data: { orderId: oldOrder.id, id: 42n, fill: 4n, fillPrice: 400_000n },
+          },
+        } as const;
+        market.publish(trade as never);
+        market.publish(trade as never);
+        await vi.advanceTimersByTimeAsync(0);
+        if (gap) {
+          expect(previous.streamSeq).toBeNull();
+          expect(previous.state.invBase).toBe(3);
+          apiGetPending.mockResolvedValue({
+            ...snapshot,
+            seqId: 12n,
+            buys: [{ ...oldOrder, size: 6 }],
+          });
+          apiGetPosition.mockResolvedValue({
+            assetId: 123n,
+            epoch: 4n,
+            bookSeqId: 12n,
+            size: 7n,
+            side: false,
+          });
+          await runWithBotContext(bot, () => runAssetEpochCheck({} as never, stream));
+        }
+        expect(previous.state.invBase).toBe(7);
+        expect(previous.state.pending.get(oldOrder.id)?.size).toBe(6);
+        expect(bot.state.invBase).toBe(55);
+        expect(bot.state.pending.size).toBe(0);
+        expect(trading.drain()).toEqual(
+          gap ? [] : [{ type: "own-order-changed", epoch: 4n, trade: true }],
+        );
+
+        market.publish({
+          type: "market",
+          update: { ...trade.update, type: "resolution", seqId: 13n },
+        } as never);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(previous.state.resolvedEpoch).toBe(4n);
+        expect(previous.state.pending.size).toBe(0);
+        expect(oldIntent.status).toBe("unfulfillable");
+        expect(bot.orderIntents.getOutstanding()).toEqual([newIntent]);
+        expect(localBook.closed).toBe(false);
+        expect(bot.state.resolvedEpoch).not.toBe(5n);
+
+        apiGetPosition.mockResolvedValue({
+          assetId: 123n,
+          epoch: 4n,
+          bookSeqId: null,
+          size: 8n,
+          side: false,
+        });
+        apiGetClaimable.mockResolvedValue({ claimable: 0n });
+        await runWithBotContext(bot, () => runAssetEpochCheck({} as never, stream));
+        expect(previous.state.invBase).toBe(8);
+        expect(bot.state.invBase).toBe(55);
+        expect(bot.state.settlingEpochs.size).toBe(0);
+        expect(apiGetAssetAtEpoch).toHaveBeenCalledTimes(gap ? 2 : 1);
+      } finally {
+        controller.abort();
+        market.wake();
+        await marketTask;
+      }
+    },
+  );
+
+  it("retires current-epoch intents on REST resolution and accepts a terminal position without a sequence", async () => {
+    const bot = createBotContext({ ASSET_ID: "123" });
+    Object.assign(bot.state, { epoch: 4n, asset: asset(4n) });
+    const intent = bot.orderIntents.getOrCreate({
+      kind: "cancel",
+      assetId: "123",
+      epoch: 4n,
+      slot: "target",
+      targetOrderHash: "target",
+    });
+    apiGetAsset.mockResolvedValue(asset(4n, { isResolved: true }));
+    apiGetPending.mockResolvedValue({
+      assetId: 123n,
+      epoch: 4n,
+      seqId: 1n,
+      buys: [{ id: "stale-order" }],
+      sells: [],
+    });
+    apiGetPosition.mockResolvedValue({
+      assetId: 123n,
+      epoch: 4n,
+      size: 3n,
+      side: false,
+      bookSeqId: null,
+    });
+    apiGetBalance.mockResolvedValue({ balance: 123n, pending: 0n });
+    await runWithBotContext(bot, async () => {
+      await runAssetEpochCheck({} as never);
+      await refreshPrivateState({} as never);
+    });
+    expect(bot.orderIntents.getOutstanding()).toEqual([]);
+    expect(intent.status).toBe("completed");
+    expect(bot.state.pending.size).toBe(0);
+    expect(bot.state.invBase).toBe(3);
+    expect(apiCancelOrder).not.toHaveBeenCalled();
   });
 
   it("marks a resolved current epoch as resolved even when its price is zero", async () => {
@@ -421,6 +652,25 @@ describe("expired-epoch order handling", () => {
 
     expect(apiCancelOrder).toHaveBeenCalledWith(expect.anything(), 4n, ZeroHash);
     expect(apiSendOrder).not.toHaveBeenCalled();
+  });
+
+  it("skips cancel-all if the pending lookup crosses resolution or rollover", async () => {
+    STATE.asset!.expiration = BigInt(Math.floor(Date.now() / 1000));
+    apiGetPending.mockImplementationOnce(async () => {
+      STATE.resolvedEpoch = 4n;
+      return { buys: [{ id: "resting" }], sells: [] };
+    });
+    await cancelQuotesForExpiredEpoch({} as never);
+    await cancelQuotesForExpiredEpoch({} as never);
+    expect(apiGetPending).toHaveBeenCalledTimes(1);
+    expect(apiCancelOrder).not.toHaveBeenCalled();
+    STATE.resolvedEpoch = null;
+    apiGetPending.mockImplementationOnce(async () => {
+      STATE.epoch = 5n;
+      return { buys: [{ id: "resting" }], sells: [] };
+    });
+    await cancelQuotesForExpiredEpoch({} as never);
+    expect(apiCancelOrder).not.toHaveBeenCalled();
   });
 
   it("does not cancel active quotes through the expired-epoch path", async () => {

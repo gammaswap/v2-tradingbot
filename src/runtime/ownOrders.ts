@@ -2,6 +2,8 @@ import type { WebSocketMarketUpdate } from "@gammaswap/v2-exchange-sdk";
 import type { ApiPendingResponse, PendingOrder } from "../utils/types.js";
 import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
 import { getOrderKey } from "../utils/utils.js";
+import { isEpochResolved } from "./tradingGuards.js";
+import type { EpochOrderState } from "./state.js";
 import type { TrackedOrderIntent } from "./orderIntent.js";
 import {
   RUNTIME_ORDER_INTENTS as INTENTS,
@@ -29,15 +31,30 @@ export type OwnOrderUpdateResult = {
   needsReconciliation: boolean;
 };
 
-function currentTracking(): OwnOrderTrackingState {
-  const tracking = STATE.ownOrders;
-  if (tracking.epoch !== STATE.epoch) {
-    tracking.epoch = STATE.epoch;
+/** Resolution guarantees no resting orders; it does not establish how an unknown placement ended. */
+export function resolveOwnOrderEpoch(state: EpochOrderState = STATE): void {
+  const epoch = state.epoch;
+  state.resolvedEpoch = epoch;
+  state.pending.clear();
+  state.pendingBuys.clear();
+  state.pendingSells.clear();
+  state.ownOrders.orders.clear();
+  for (const intent of INTENTS.getOutstanding()) {
+    if (intent.epoch !== epoch || intent.assetId !== CFG.ASSET_ID) continue;
+    if (intent.kind === "cancel") INTENTS.markCompleted(intent, "cancel-already-completed");
+    else INTENTS.markUnfulfillable(intent);
+  }
+}
+
+function currentTracking(state: EpochOrderState = STATE): OwnOrderTrackingState {
+  const tracking = state.ownOrders;
+  if (tracking.epoch !== state.epoch) {
+    tracking.epoch = state.epoch;
     tracking.seqId = null;
     tracking.orders.clear();
-    STATE.pending.clear();
-    STATE.pendingBuys.clear();
-    STATE.pendingSells.clear();
+    state.pending.clear();
+    state.pendingBuys.clear();
+    state.pendingSells.clear();
   }
   return tracking;
 }
@@ -46,26 +63,26 @@ function isClosed(order: TrackedOwnOrder): boolean {
   return order.status !== "submitted" && order.status !== "open";
 }
 
-function removePendingOrder(id: string): void {
-  const previous = STATE.pending.get(id);
+function removePendingOrder(id: string, state: EpochOrderState): void {
+  const previous = state.pending.get(id);
   if (!previous) return;
-  const tree = previous.side === "buy" ? STATE.pendingBuys : STATE.pendingSells;
+  const tree = previous.side === "buy" ? state.pendingBuys : state.pendingSells;
   tree.delete(getOrderKey(previous));
-  STATE.pending.delete(id);
+  state.pending.delete(id);
 }
 
-function publishPendingOrder(tracked: TrackedOwnOrder): void {
+function publishPendingOrder(tracked: TrackedOwnOrder, state: EpochOrderState): void {
   const order = tracked.order;
-  removePendingOrder(order.id);
+  removePendingOrder(order.id, state);
   if (tracked.status !== "open") return;
-  STATE.pending.set(order.id, order);
-  const tree = order.side === "buy" ? STATE.pendingBuys : STATE.pendingSells;
+  state.pending.set(order.id, order);
+  const tree = order.side === "buy" ? state.pendingBuys : state.pendingSells;
   tree.set(getOrderKey(order), order);
 }
 
 /** Register the deterministic hash before POST, without assuming the order was accepted. */
 export function registerOwnOrder(order: PendingOrder): TrackedOwnOrder | null {
-  if (order.epoch !== STATE.epoch) return null;
+  if (order.epoch !== STATE.epoch || isEpochResolved(STATE, order.epoch)) return null;
   const tracking = currentTracking();
   const existing = tracking.orders.get(order.id);
   if (existing) {
@@ -123,15 +140,18 @@ export function finishIntentSubmission(intent: TrackedOrderIntent): void {
  * Return ownership even for snapshot-covered events: inventory has a separate boundary.
  * This component only maintains orders; the caller handles inventory and notifications.
  */
-export function applyOwnOrderUpdate(update: WebSocketMarketUpdate): OwnOrderUpdateResult | null {
+export function applyOwnOrderUpdate(
+  update: WebSocketMarketUpdate,
+  state: EpochOrderState = STATE,
+): OwnOrderUpdateResult | null {
   if (
     update.assetId !== BigInt(CFG.ASSET_ID) ||
-    update.epoch !== STATE.epoch ||
+    update.epoch !== state.epoch ||
     update.type === "resolution"
   ) {
     return null;
   }
-  const tracking = currentTracking();
+  const tracking = currentTracking(state);
   const id = update.type === "cancel" ? update.data.cancelId : update.data.orderId;
   const tracked = tracking.orders.get(id);
   if (!tracked) return null;
@@ -177,7 +197,7 @@ export function applyOwnOrderUpdate(update: WebSocketMarketUpdate): OwnOrderUpda
 
   tracked.seqId = update.seqId;
   tracking.seqId = update.seqId;
-  publishPendingOrder(tracked);
+  publishPendingOrder(tracked, state);
   return { ...result, changed: true };
 }
 
@@ -185,17 +205,19 @@ export function applyOwnOrderUpdate(update: WebSocketMarketUpdate): OwnOrderUpda
 export function reconcileOwnOrderSnapshot(
   snapshot: ApiPendingResponse,
   acknowledged: TrackedOrderIntent[] = [],
+  state: EpochOrderState = STATE,
 ): boolean {
-  if (snapshot.assetId !== BigInt(CFG.ASSET_ID) || snapshot.epoch !== STATE.epoch) {
+  if (snapshot.assetId !== BigInt(CFG.ASSET_ID) || snapshot.epoch !== state.epoch) {
     return false;
   }
-  const tracking = currentTracking();
+  if (isEpochResolved(state, snapshot.epoch)) return true;
+  const tracking = currentTracking(state);
   if (tracking.seqId != null && snapshot.seqId < tracking.seqId) return false;
 
   const present = new Set<string>();
-  STATE.pending.clear();
-  STATE.pendingBuys.clear();
-  STATE.pendingSells.clear();
+  state.pending.clear();
+  state.pendingBuys.clear();
+  state.pendingSells.clear();
   for (const [orders, side] of [
     [snapshot.buys, "buy"],
     [snapshot.sells, "sell"],
@@ -212,7 +234,7 @@ export function reconcileOwnOrderSnapshot(
       tracked.seqId = snapshot.seqId;
       tracking.orders.set(order.id, tracked);
       present.add(order.id);
-      publishPendingOrder(tracked);
+      publishPendingOrder(tracked, state);
     }
   }
 
@@ -249,7 +271,7 @@ export function reconcileOwnOrderSnapshot(
       tracked.status = "closed";
       tracked.seqId = snapshot.seqId;
     }
-    const inventory = STATE.inventorySeq;
+    const inventory = state.inventorySeq;
     if (
       isClosed(tracked) &&
       !tracked.submissionPending &&
@@ -270,12 +292,13 @@ export function reconcileOwnOrderSnapshot(
 /** Apply order and economic effects independently, since their snapshots can differ. */
 export function processOwnMarketUpdate(
   update: WebSocketMarketUpdate,
+  state: EpochOrderState = STATE,
 ): "ignored" | "changed" | "recover" {
-  const result = applyOwnOrderUpdate(update);
+  const result = applyOwnOrderUpdate(update, state);
   if (!result) return "ignored";
   const { order: tracked } = result;
   let changed = result.changed;
-  const cursor = STATE.inventorySeq;
+  const cursor = state.inventorySeq;
   if (
     result.needsReconciliation &&
     (update.type !== "trade" ||
@@ -289,12 +312,12 @@ export function processOwnMarketUpdate(
     if (!cursor || cursor.epoch !== update.epoch) return "recover";
     if (update.seqId > cursor.seqId) {
       const delta = tracked.order.side === "buy" ? update.data.fill : -update.data.fill;
-      STATE.invBase = protocolValueToSafeNumber(
-        BigInt(STATE.invBase) + delta,
+      state.invBase = protocolValueToSafeNumber(
+        BigInt(state.invBase) + delta,
         "inventory after fill",
       );
-      STATE.inventorySeq = { epoch: update.epoch, seqId: update.seqId };
-      STATE.lastTradeTime = Date.now();
+      state.inventorySeq = { epoch: update.epoch, seqId: update.seqId };
+      state.lastTradeTime = Date.now();
       changed = true;
     }
   }
@@ -307,11 +330,11 @@ export function processOwnMarketUpdate(
       )
         continue;
       const replacement =
-        intent.expectedOrderHash && STATE.ownOrders.orders.get(intent.expectedOrderHash);
+        intent.expectedOrderHash && state.ownOrders.orders.get(intent.expectedOrderHash);
       if (
         replacement &&
         replacement.status !== "submitted" &&
-        !STATE.pending.has(intent.targetOrderHash)
+        !state.pending.has(intent.targetOrderHash)
       )
         INTENTS.markCompleted(intent, "cancel-replace-succeeded");
     } else if (intent.expectedOrderHash === tracked.order.id && tracked.status !== "submitted") {

@@ -6,6 +6,7 @@ import {
   apiGetBalance,
   apiGetClaimable,
   apiGetAsset,
+  apiGetAssetAtEpoch,
   apiGetPending,
   apiGetPosition,
   apiSendOrder,
@@ -42,11 +43,17 @@ import { markFairValueStale, refreshFairValueFromCachedOracle } from "./fairValu
 import type { PendingOrder, AssetEpochCheckResult, BookSnapshot } from "../utils/types.js";
 import { TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { makeQuoteSlot, planOrders } from "./orderPlanner.js";
-import { canTradeCurrentAsset, isCurrentEpochExpired } from "./tradingGuards.js";
-import { prepareOwnOrder, finishIntentSubmission, reconcileOwnOrderSnapshot } from "./ownOrders.js";
+import { canTradeCurrentAsset, isCurrentEpochExpired, isEpochResolved } from "./tradingGuards.js";
+import {
+  prepareOwnOrder,
+  finishIntentSubmission,
+  reconcileOwnOrderSnapshot,
+  resolveOwnOrderEpoch,
+} from "./ownOrders.js";
 import type { PrivateStream } from "./marketData.js";
 import type { TrackedOrderIntent } from "./orderIntent.js";
 import { applyPositionSnapshot } from "./inventory.js";
+import { retainUnresolvedEpoch, type SettlingEpoch } from "./state.js";
 import { reconcileAssetEpoch } from "./assetLifecycle.js";
 import { RUNTIME_ORDER_INTENTS as ORDER_INTENTS } from "./context.js";
 import {
@@ -211,19 +218,65 @@ export async function cancelAllOpenOrdersOnShutdown(
   logger.error("shutdown cancellation finished with pending balance remaining");
 }
 
-export async function runAssetEpochCheck(wallet: Wallet): Promise<AssetEpochCheckResult> {
+async function reconcileSettlingEpoch(wallet: Wallet, previous: SettlingEpoch): Promise<void> {
+  const state = previous.state;
+  const epoch = state.epoch;
+  try {
+    if (state.resolvedEpoch !== epoch) {
+      const asset = await apiGetAssetAtEpoch(epoch);
+      if (asset.epoch !== epoch || asset.assetId !== BigInt(CFG.ASSET_ID)) return;
+      if (asset.isResolved) resolveOwnOrderEpoch(state);
+    }
+    if (state.resolvedEpoch === epoch) {
+      // The final position covers fills missed immediately before resolution.
+      const position = await apiGetPosition(epoch);
+      if (!applyPositionSnapshot(position, state)) return;
+      if ((await apiGetClaimable(epoch)).claimable > 0n) await apiClaim(wallet, epoch);
+      STATE.settlingEpochs.delete(epoch);
+      return;
+    }
+    const acknowledged = ORDER_INTENTS.getOutstanding().filter(
+      (i) => i.epoch === epoch && i.status === "accepted",
+    );
+    const snapshot = await apiGetPending(STATE.account, epoch);
+    if (state.resolvedEpoch === epoch) return;
+    const applied = reconcileOwnOrderSnapshot(snapshot, acknowledged, state);
+    try {
+      if (applied && isCurrentEpochExpired(state) && state.pending.size > 0)
+        await apiCancelOrder(wallet, epoch, ZeroHash);
+    } finally {
+      // A gap requires an authoritative position even if the cancel failed or orders were newer.
+      if (previous.streamSeq == null && state.resolvedEpoch !== epoch) {
+        const position = await apiGetPosition(epoch);
+        if (state.resolvedEpoch !== epoch) applyPositionSnapshot(position, state);
+      }
+    }
+  } catch (error) {
+    logger.warn(`settlement check failed for epoch ${epoch}:`, errorMessage(error));
+  }
+}
+
+export async function runAssetEpochCheck(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<AssetEpochCheckResult> {
   logger.info("=============runAssetEpochCheck:start============================");
   const currentAsset = await apiGetAsset();
   const result = await reconcileAssetEpoch(STATE, currentAsset, wallet, {
     getClaimable: async (epoch) => (await apiGetClaimable(epoch)).claimable,
     claim: async (claimWallet, epoch) => apiClaim(claimWallet, epoch),
-    hasPendingOrders,
-    cancelAllOrders,
+    retainUnresolvedEpoch: () => retainUnresolvedEpoch(STATE, stream?.seqId ?? null),
     refreshFairValue: () => {
       refreshFairValueFromCachedOracle();
     },
     markResolved: markFairValueStale,
   });
+  if (result.resolved) resolveOwnOrderEpoch();
+  await Promise.all(
+    Array.from(STATE.settlingEpochs.values(), (previous) =>
+      reconcileSettlingEpoch(wallet, previous),
+    ),
+  );
   logger.info("asset refreshed:", STATE.asset);
   logger.info("=============runAssetEpochCheck:end============================");
   return result;
@@ -261,14 +314,14 @@ export async function refreshPrivateState(wallet: Wallet): Promise<bigint | null
       balance.balance - balance.pending,
       "available base balance",
     );
-    if (position.bookSeqId == null) return null;
+    if (position.bookSeqId == null && !isEpochResolved(STATE, epoch)) return null;
     const positionApplied = applyPositionSnapshot(position);
     logger.info("trading state refreshed:", {
       pending: STATE.pending.size,
       baseBal: STATE.baseBal,
       invBase: STATE.invBase,
     });
-    if (!ordersApplied || !positionApplied) return null;
+    if (!ordersApplied || !positionApplied || position.bookSeqId == null) return null;
     return pendingResp.seqId < position.bookSeqId ? pendingResp.seqId : position.bookSeqId;
   } catch (e: unknown) {
     logger.warn("private state refresh error:", errorMessage(e));
@@ -277,10 +330,15 @@ export async function refreshPrivateState(wallet: Wallet): Promise<bigint | null
 }
 
 export async function cancelQuotesForExpiredEpoch(wallet: Wallet): Promise<void> {
-  if (!isCurrentEpochExpired(STATE)) return;
+  const epoch = STATE.epoch;
+  if (!isCurrentEpochExpired(STATE) || isEpochResolved(STATE, epoch)) return;
   try {
-    if (await hasPendingOrders()) {
-      await apiCancelOrder(wallet, STATE.epoch, ZeroHash);
+    if (
+      (await hasPendingOrders(epoch)) &&
+      STATE.epoch === epoch &&
+      !isEpochResolved(STATE, epoch)
+    ) {
+      await apiCancelOrder(wallet, epoch, ZeroHash);
     }
   } catch (error: unknown) {
     logger.warn("expired-epoch cancellation failed:", errorMessage(error));
@@ -293,10 +351,13 @@ export async function cancelQuotesForExpiredEpoch(wallet: Wallet): Promise<void>
  * retried on the next call.
  */
 export async function cancelQuotesWhileStale(wallet: Wallet) {
+  const epoch = STATE.epoch;
+  if (isEpochResolved(STATE, epoch)) return;
   try {
-    if (await hasPendingOrders()) {
+    if (await hasPendingOrders(epoch)) {
       await sleep(1000);
-      await apiCancelOrder(wallet, STATE.epoch, ZeroHash);
+      if (STATE.epoch !== epoch || isEpochResolved(STATE, epoch)) return;
+      await apiCancelOrder(wallet, epoch, ZeroHash);
       logger.warn("reference price stale: cancelled resting quotes", {
         epoch: STATE.epoch.toString(),
       });
@@ -733,7 +794,9 @@ export async function reconcileOrderIntents(
   wallet: Wallet,
   stream?: PrivateStream,
 ): Promise<boolean> {
-  const cancellations = ORDER_INTENTS.getOutstanding("cancel");
+  const cancellations = ORDER_INTENTS.getOutstanding("cancel").filter(
+    (intent) => !STATE.settlingEpochs.has(intent.epoch),
+  );
   if (cancellations.length === 0) return true;
   const epoch = STATE.epoch;
   const views = await pendingViews(wallet, cancellations, stream);
@@ -792,6 +855,7 @@ async function reconcileQuoteIntents(wallet: Wallet, stream?: PrivateStream): Pr
     (intent) =>
       intent.kind !== "cancel" &&
       intent.timeInForce !== TimeInForce.IOC &&
+      !STATE.settlingEpochs.has(intent.epoch) &&
       (!stream || intent.epoch !== STATE.epoch),
   );
   if (!intents.length) return;

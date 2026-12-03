@@ -31,7 +31,24 @@ function compareBuyOrderKeys(a: OrderKey, b: OrderKey): number {
   return a.id.localeCompare(b.id);
 }
 
+export type EpochOrderState = Pick<
+  RuntimeState,
+  | "epoch"
+  | "pending"
+  | "pendingBuys"
+  | "pendingSells"
+  | "ownOrders"
+  | "invBase"
+  | "inventorySeq"
+  | "lastTradeTime"
+  | "asset"
+  | "resolvedEpoch"
+  | "expiredEpoch"
+>;
+export type SettlingEpoch = { state: EpochOrderState; streamSeq: bigint | null };
+
 export type RuntimeState = {
+  settlingEpochs: Map<bigint, SettlingEpoch>;
   asset: Asset | null;
   periodLength: number | null;
   book: BookSnapshot | null;
@@ -82,21 +99,51 @@ export type RuntimeState = {
   lastTradeTime: number;
 };
 
+function emptyOrderState(): Pick<
+  EpochOrderState,
+  "pending" | "pendingBuys" | "pendingSells" | "ownOrders" | "invBase" | "inventorySeq"
+> {
+  return {
+    pending: new Map(),
+    pendingBuys: new TreeMap([], { comparator: compareBuyOrderKeys }),
+    pendingSells: new TreeMap([], { comparator: compareSellOrderKeys }),
+    ownOrders: { epoch: null, seqId: null, orders: new Map() },
+    invBase: 0,
+    inventorySeq: null,
+  };
+}
+
+export function retainUnresolvedEpoch(state: RuntimeState, streamSeq: bigint | null): void {
+  state.settlingEpochs.set(state.epoch, {
+    streamSeq,
+    state: {
+      epoch: state.epoch,
+      asset: state.asset,
+      resolvedEpoch: state.resolvedEpoch,
+      expiredEpoch: state.expiredEpoch,
+      pending: state.pending,
+      pendingBuys: state.pendingBuys,
+      pendingSells: state.pendingSells,
+      ownOrders: state.ownOrders,
+      invBase: state.invBase,
+      inventorySeq: state.inventorySeq,
+      lastTradeTime: state.lastTradeTime,
+    },
+  });
+  Object.assign(state, emptyOrderState());
+}
+
 export function createInitialState(config = CFG): RuntimeState {
   return {
+    ...emptyOrderState(),
+    settlingEpochs: new Map(),
     asset: null,
     periodLength: null,
     book: null,
     bookUpdatedAtMs: 0,
-    pending: new Map(),
-    pendingBuys: new TreeMap([], { comparator: compareBuyOrderKeys }),
-    pendingSells: new TreeMap([], { comparator: compareSellOrderKeys }),
     localOrderTs: new Map(),
-    ownOrders: { epoch: null, seqId: null, orders: new Map() },
     accountBalance: 0,
     baseBal: 0,
-    invBase: 0,
-    inventorySeq: null,
     resolvedEpoch: null,
     expiredEpoch: null,
     aggressionBlockedEpoch: null,
