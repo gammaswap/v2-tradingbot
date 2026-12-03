@@ -291,10 +291,14 @@ export function validateRiskConfiguration(config = CFG): string[] {
     }
   }
 
-  for (const name of ["QUOTE_REPRICE_TICKS", "QUOTE_RESIZE_UNITS"] as const) {
+  for (const name of ["QUOTE_REPRICE_TICKS", "QUOTE_RESIZE_UNITS", "QUOTE_RESUME_QUIET_MS"] as const) {
     if (!Number.isSafeInteger(config[name]) || config[name] <= 0) {
       errors.push(`${name} must be a positive safe integer`);
     }
+  }
+
+  if (!Number.isSafeInteger(config.QUOTE_SHARP_MOVE_TICKS) || config.QUOTE_SHARP_MOVE_TICKS < 0) {
+    errors.push("QUOTE_SHARP_MOVE_TICKS must be a non-negative safe integer");
   }
 
   if (
@@ -575,6 +579,8 @@ function buildConfig() {
     LADDER_PRICE_MODEL: envNum("LADDER_PRICE_MODEL", 1),
     QUOTE_REPRICE_TICKS: envNum("QUOTE_REPRICE_TICKS", 10),
     QUOTE_RESIZE_UNITS: envNum("QUOTE_RESIZE_UNITS", 11),
+    QUOTE_SHARP_MOVE_TICKS: envNum("QUOTE_SHARP_MOVE_TICKS", 0),
+    QUOTE_RESUME_QUIET_MS: envNum("QUOTE_RESUME_QUIET_MS", 1_000),
     // Base interval, in milliseconds, between passive quote-maintenance
     // passes.
     QUOTE_LOOP_MS: envNum("QUOTE_LOOP_MS", 10000),

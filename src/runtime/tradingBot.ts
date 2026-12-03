@@ -61,6 +61,8 @@ export type TradingBotOptions = {
   quote?: {
     repriceTicks?: number;
     resizeUnits?: number;
+    sharpMoveTicks?: number;
+    resumeQuietMs?: number;
     quoteLoopMs?: number;
     quoteJitterMs?: number;
     orderFailureCooldownMs?: number;
@@ -265,6 +267,8 @@ function getOptionOverrides(options: TradingBotOptions): Record<string, unknown>
     MAX_ORDER_SIZE: options.maxOrderSize,
     QUOTE_REPRICE_TICKS: options.quote?.repriceTicks,
     QUOTE_RESIZE_UNITS: options.quote?.resizeUnits,
+    QUOTE_SHARP_MOVE_TICKS: options.quote?.sharpMoveTicks,
+    QUOTE_RESUME_QUIET_MS: options.quote?.resumeQuietMs,
     QUOTE_LOOP_MS: options.quote?.quoteLoopMs,
     QUOTE_JITTER_MS: options.quote?.quoteJitterMs,
     ORDER_FAILURE_COOLDOWN_MS: options.quote?.orderFailureCooldownMs,

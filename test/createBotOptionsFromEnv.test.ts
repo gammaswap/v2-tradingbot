@@ -40,6 +40,22 @@ it.each([
   expect(createBotOptionsFromEnvironment().quote?.resizeUnits).toBe(expected);
 });
 
+it.each([
+  [undefined, undefined, 0, 1_000],
+  ["30", "1500", 30, 1_500],
+] as const)(
+  "forwards sharp move settings (%s, %s)",
+  async (ticks, quietMs, expectedTicks, expectedMs) => {
+    vi.stubEnv("QUOTE_SHARP_MOVE_TICKS", ticks);
+    vi.stubEnv("QUOTE_RESUME_QUIET_MS", quietMs);
+    const { createBotOptionsFromEnvironment } =
+      await import("../src/app/createBotOptionsFromEnv.js");
+    const { quote } = createBotOptionsFromEnvironment();
+    expect(quote?.sharpMoveTicks).toBe(expectedTicks);
+    expect(quote?.resumeQuietMs).toBe(expectedMs);
+  },
+);
+
 describe("oracle notification environment forwarding", () => {
   it.each([
     [undefined, undefined, 2, 500],

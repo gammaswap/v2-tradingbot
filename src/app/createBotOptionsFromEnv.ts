@@ -75,6 +75,8 @@ export function createBotOptionsFromEnvironment(): TradingBotOptions {
     quote: {
       repriceTicks: CFG.QUOTE_REPRICE_TICKS,
       resizeUnits: CFG.QUOTE_RESIZE_UNITS,
+      sharpMoveTicks: CFG.QUOTE_SHARP_MOVE_TICKS,
+      resumeQuietMs: CFG.QUOTE_RESUME_QUIET_MS,
       quoteLoopMs: CFG.QUOTE_LOOP_MS,
       quoteJitterMs: CFG.QUOTE_JITTER_MS,
       orderFailureCooldownMs: CFG.ORDER_FAILURE_COOLDOWN_MS,

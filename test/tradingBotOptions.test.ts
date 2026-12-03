@@ -54,6 +54,10 @@ describe("TradingBot options", () => {
 
   it.each([
     [{ quote: { resizeUnits: 0 } }, "QUOTE_RESIZE_UNITS"],
+    [{ quote: { sharpMoveTicks: -1 } }, "QUOTE_SHARP_MOVE_TICKS"],
+    [{ quote: { sharpMoveTicks: 1.5 } }, "QUOTE_SHARP_MOVE_TICKS"],
+    [{ quote: { resumeQuietMs: 0 } }, "QUOTE_RESUME_QUIET_MS"],
+    [{ quote: { resumeQuietMs: 0.5 } }, "QUOTE_RESUME_QUIET_MS"],
     [{ quote: { resizeUnits: 1.5 } }, "QUOTE_RESIZE_UNITS"],
     [{ quote: { repriceTicks: 0 } }, "QUOTE_REPRICE_TICKS"],
     [{ quote: { repriceTicks: 1.5 } }, "QUOTE_REPRICE_TICKS"],
