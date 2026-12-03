@@ -12,6 +12,7 @@ import { cancelAllOpenOrdersOnShutdown, cleanUpAllOrders, hasPendingOrders } fro
 import { initializePeriodLength } from "./state.js";
 import { applyPositionSnapshot } from "./inventory.js";
 import { RuntimeEventQueue } from "./events.js";
+import { SharpMoveProtection } from "./sharpMove.js";
 import { startOracleFeed, type OracleFeed } from "./oracle.js";
 import { startOrderBookFeed, type OrderBookFeed } from "./orderbook.js";
 import { runRuntimeCoordinator } from "./coordinator.js";
@@ -325,6 +326,7 @@ function getOptionOverrides(options: TradingBotOptions): Record<string, unknown>
 
 export class TradingBot {
   private readonly wallet: Wallet;
+  private readonly sharpMove: SharpMoveProtection;
   private readonly context: BotContext;
   private readonly controlSocketPath?: string;
   private readonly abortController = new AbortController();
@@ -346,6 +348,7 @@ export class TradingBot {
     }
 
     this.wallet = options.wallet;
+    this.sharpMove = new SharpMoveProtection(this.wallet);
     this.controlSocketPath = options.controlSocketPath;
     this.context = createBotContext(getOptionOverrides(options));
     this.context.state.account = this.wallet.address;
@@ -397,7 +400,9 @@ export class TradingBot {
     // with close() and waitForFirstPrice(). startOracleFeed() returns a
     // no-op feed when USE_ORACLE_FAIR_VALUE is false, so no oracle
     // websocket is started in that mode.
-    this.oracleFeed = await startOracleFeed(queue);
+    this.oracleFeed = await startOracleFeed(queue, (price) => {
+      if (this.running) this.sharpMove.onFairValue(price);
+    });
     this.orderBookFeed = await startOrderBookFeed(queue);
 
     if (CFG.USE_ORACLE_FAIR_VALUE) {
@@ -422,8 +427,9 @@ export class TradingBot {
       queue,
       this.abortController.signal,
       this.context,
-    ).finally(() => {
+    ).finally(async () => {
       this.running = false;
+      await this.sharpMove.stop();
     });
     logger.info("trading bot started", { assetId: CFG.ASSET_ID, epoch: STATE.epoch.toString() });
   }
@@ -439,6 +445,7 @@ export class TradingBot {
   private async stopInContext(): Promise<void> {
     logger.info("stopping trading bot");
     this.abortController.abort();
+    await this.sharpMove.stop();
 
     // Wait for an in-flight coordinator pass so it cannot submit new work
     // concurrently with the shutdown cancel-all request.

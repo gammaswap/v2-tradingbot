@@ -88,6 +88,10 @@ export class OrderIntentManager {
     private readonly nonceManager = new NonceManager(),
   ) {}
 
+  nextNonce(): bigint {
+    return this.nonceManager.next();
+  }
+
   getOrCreate(input: OrderIntentInput): TrackedOrderIntent {
     const normalized = normalizeIntentInput(input);
     const intentId = makeOrderIntentId(normalized);
