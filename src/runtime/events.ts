@@ -6,6 +6,7 @@ export type RuntimeEvent =
   | { type: "market-resync"; reason: string }
   | { type: "market-resolved"; epoch: bigint }
   | { type: "market-trade"; update: WebSocketTradeUpdate }
+  | { type: "book-price-changed"; assetId: bigint; epoch: bigint }
   | { type: "own-order-changed"; epoch: bigint; trade: boolean }
   | { type: "oracle-state-changed" };
 
