@@ -77,6 +77,7 @@ beforeEach(() => {
   STATE.resolvedEpoch = null;
   STATE.expiredEpoch = null;
   STATE.aggressionBlockedEpoch = null;
+  STATE.sharpMovePause = null;
   STATE.pending.clear();
 });
 
@@ -235,6 +236,26 @@ describe("coordinator step", () => {
     expect(cancelQuotesWhileStale).toHaveBeenCalledOnce();
     expect(refreshPrivateState).not.toHaveBeenCalled();
     expect(stepContext.nextQuote).toBeGreaterThan(Date.now());
+  });
+
+  it.each([
+    [1n, 0],
+    [0n, 1],
+  ] as const)("reconciles with a sharp-move pause for epoch %s", async (epoch, passes) => {
+    const ctx = context();
+    ctx.nextPrivateRefresh = 0;
+    STATE.sharpMovePause = {
+      epoch,
+      quietAnchorPrice: 530_000,
+      quietUntil: Date.now() - 1,
+      sweepInFlight: false,
+      needsSweep: false,
+      nextSweepAt: 0,
+    };
+    ctx.queue.publish({ type: "oracle-state-changed" });
+    await runCoordinatorStep(ctx);
+    expect(refreshPrivateState).toHaveBeenCalledOnce();
+    expect(runQuoteMaintenance).toHaveBeenCalledTimes(passes);
   });
 
   it("runs quote maintenance for an active asset", async () => {

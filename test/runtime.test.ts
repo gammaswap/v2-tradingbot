@@ -29,6 +29,7 @@ vi.mock("../src/api/api.js", () => ({
   apiCancelReplaceOrder,
 }));
 
+const { SharpMoveProtection } = await import("../src/runtime/sharpMove.js");
 const { runMarketDataLoop } = await import("../src/runtime/marketData.js");
 const { STATE } = await import("../src/runtime/state.js");
 const {
@@ -1028,6 +1029,31 @@ describe("active quote batches", () => {
 
     expect(await batch).toBeUndefined();
     expect(apiSendOrder).toHaveBeenCalledTimes(4);
+  });
+
+  it("stops the current and subsequent maker passes after a sharp move during replacement", async () => {
+    const protection = new SharpMoveProtection(wallet);
+    botContext.config.QUOTE_SHARP_MOVE_TICKS = 30;
+    addPendingBuy("old-buy", 300_000);
+    const response = deferred<typeof replaced>();
+    const started = deferred<void>();
+    apiCancelReplaceOrder.mockImplementationOnce(() => {
+      started.resolve();
+      return response.promise;
+    });
+    apiCancelOrder.mockResolvedValueOnce({ data: { status: "CANCELLED" } });
+
+    const batch = runBatch();
+    await started.promise;
+    setFairValue(530_000);
+    runWithBotContext(botContext, () => protection.onFairValue(530_000));
+    expect(apiCancelOrder).toHaveBeenCalledWith(wallet, 4n, ZeroHash, expect.any(BigInt));
+    response.resolve(replaced);
+    expect(await batch).toBe("paused");
+    expect(await runBatch()).toBe("paused");
+    expect(apiCancelReplaceOrder).toHaveBeenCalledOnce();
+    expect(apiSendOrder).not.toHaveBeenCalled();
+    await protection.stop();
   });
 
   it("pauses before placements when pricing becomes unavailable during replacements", async () => {

@@ -243,6 +243,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   context.bookReady =
     bookReady && !localBook.needsResync && !localBook.closed && STATE.book?.epoch === STATE.epoch;
   const tradingEnabled =
+    (CFG.IS_TAKER || STATE.sharpMovePause?.epoch !== STATE.epoch) &&
     !context.balanceRefreshPending &&
     !context.signal?.aborted &&
     context.bookReady &&

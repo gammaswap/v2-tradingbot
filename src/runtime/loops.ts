@@ -455,6 +455,7 @@ export async function runQuoteMaintenance(
     logger.debug("quote maintenance skipped: bot is configured as taker");
     return;
   }
+  if (STATE.sharpMovePause?.epoch === STATE.epoch) return "paused";
   logger.info("=============runQuoteMaintenance:start============================");
   const book = STATE.book;
   if (!book) return;
@@ -553,6 +554,7 @@ export async function runQuoteMaintenance(
   const checkBatch = (): "current" | "reprice" | "paused" => {
     const currentBook = STATE.book;
     if (
+      STATE.sharpMovePause?.epoch === batchEpoch ||
       !streamReady(stream) ||
       !currentBook ||
       !canTradeCurrentAsset(STATE) ||
