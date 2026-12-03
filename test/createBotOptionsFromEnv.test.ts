@@ -31,6 +31,15 @@ it.each([
   expect(createBotOptionsFromEnvironment().quote?.repriceTicks).toBe(expected);
 });
 
+it.each([
+  [undefined, 11],
+  ["20", 20],
+] as const)("forwards quote resize units from the environment (%s)", async (value, expected) => {
+  vi.stubEnv("QUOTE_RESIZE_UNITS", value);
+  const { createBotOptionsFromEnvironment } = await import("../src/app/createBotOptionsFromEnv.js");
+  expect(createBotOptionsFromEnvironment().quote?.resizeUnits).toBe(expected);
+});
+
 describe("oracle notification environment forwarding", () => {
   it.each([
     [undefined, undefined, 2, 500],

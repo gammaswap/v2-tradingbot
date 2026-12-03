@@ -53,6 +53,8 @@ describe("TradingBot options", () => {
   });
 
   it.each([
+    [{ quote: { resizeUnits: 0 } }, "QUOTE_RESIZE_UNITS"],
+    [{ quote: { resizeUnits: 1.5 } }, "QUOTE_RESIZE_UNITS"],
     [{ quote: { repriceTicks: 0 } }, "QUOTE_REPRICE_TICKS"],
     [{ quote: { repriceTicks: 1.5 } }, "QUOTE_REPRICE_TICKS"],
     [{ quote: { quoteLoopMs: 0 } }, "QUOTE_LOOP_MS"],

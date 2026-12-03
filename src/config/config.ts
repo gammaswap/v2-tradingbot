@@ -291,8 +291,10 @@ export function validateRiskConfiguration(config = CFG): string[] {
     }
   }
 
-  if (!Number.isSafeInteger(config.QUOTE_REPRICE_TICKS) || config.QUOTE_REPRICE_TICKS <= 0) {
-    errors.push("QUOTE_REPRICE_TICKS must be a positive safe integer");
+  for (const name of ["QUOTE_REPRICE_TICKS", "QUOTE_RESIZE_UNITS"] as const) {
+    if (!Number.isSafeInteger(config[name]) || config[name] <= 0) {
+      errors.push(`${name} must be a positive safe integer`);
+    }
   }
 
   if (
@@ -571,9 +573,10 @@ function buildConfig() {
     // Ladder construction model: 1 builds equidistant levels; 2 uses the
     // growth-space model, whose spacing expands by LEVEL_SPACING_GROWTH.
     LADDER_PRICE_MODEL: envNum("LADDER_PRICE_MODEL", 1),
+    QUOTE_REPRICE_TICKS: envNum("QUOTE_REPRICE_TICKS", 10),
+    QUOTE_RESIZE_UNITS: envNum("QUOTE_RESIZE_UNITS", 11),
     // Base interval, in milliseconds, between passive quote-maintenance
     // passes.
-    QUOTE_REPRICE_TICKS: envNum("QUOTE_REPRICE_TICKS", 10),
     QUOTE_LOOP_MS: envNum("QUOTE_LOOP_MS", 10000),
     // Maximum random timing adjustment, in milliseconds, applied to the quote
     // loop interval to avoid a perfectly predictable schedule.

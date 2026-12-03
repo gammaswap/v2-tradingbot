@@ -593,6 +593,11 @@ or reconsidering target prices during an active batch. The threshold is inclusiv
 and must be a positive integer. The default of 10 ticks is one cent. Set it to
 20 for two cents, or use `quote.repriceTicks` when constructing a bot.
 
+`QUOTE_RESIZE_UNITS` sets the minimum difference between a resting order’s
+remaining size and its target size that triggers replacement. It defaults to
+11 whole units and accepts positive integers. A difference of exactly the
+configured size qualifies. Package consumers can set `quote.resizeUnits`.
+
 `MAX_CAPITAL_EXPOSURE_PERCENT` limits the percentage of account collateral
 available to the order planner. `BASE_RESERVE_MIN` is an absolute balance floor
 that remains unavailable. Increasing either setting generally permits more

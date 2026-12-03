@@ -77,6 +77,20 @@ describe("order planning", () => {
     });
   });
 
+  it.each([
+    [undefined, 40, 0],
+    [undefined, 39, 1],
+    [20, 69, 0],
+    [20, 70, 1],
+  ] as const)("uses size threshold %s for target %i", (units, target, count) => {
+    const context = createBotContext(units === undefined ? {} : { QUOTE_RESIZE_UNITS: units });
+    runWithBotContext(context, () => {
+      const resting = { ...order("one", "buy"), size: 50_000_000 };
+      const plan = planOrders([resting], [resting.price], [target * 1_000_000], "buy", 100_000_000);
+      expect(plan.cancelReplaces).toHaveLength(count);
+    });
+  });
+
   it("uses sell-side margin when adding sell orders", () => {
     const result = planOrders([], [800_000], [1_000_000], "sell", 300_000);
 
