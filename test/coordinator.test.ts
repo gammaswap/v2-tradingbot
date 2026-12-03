@@ -251,12 +251,71 @@ describe("coordinator step", () => {
       sweepInFlight: false,
       needsSweep: false,
       nextSweepAt: 0,
+      nextVerificationAt: 0,
+      sweepCount: 1,
     };
     ctx.queue.publish({ type: "oracle-state-changed" });
     await runCoordinatorStep(ctx);
     expect(refreshPrivateState).toHaveBeenCalledOnce();
     expect(runQuoteMaintenance).toHaveBeenCalledTimes(passes);
   });
+
+  it.each(["clean", "unknown order", "new sweep", "new move", "failed snapshot"] as const)(
+    "checks the sharp-move resume boundary with %s",
+    async (scenario) => {
+      const ctx = context();
+      const pause = {
+        epoch: STATE.epoch,
+        quietAnchorPrice: 530_000,
+        quietUntil: Date.now() + 500,
+        sweepInFlight: false,
+        needsSweep: false,
+        nextSweepAt: 0,
+        nextVerificationAt: 0,
+        sweepCount: 1,
+      };
+      STATE.sharpMovePause = pause;
+      STATE.oracle.stale = false;
+      STATE.fairValue = {
+        protocolPrice: 530_000,
+        probability: 0.53,
+        spot: 1n,
+        strike: 1n,
+        expiresInSec: 900,
+        updatedAtMs: Date.now(),
+      };
+      if (scenario === "unknown order") {
+        STATE.ownOrders.orders.set("late", {
+          order: {
+            id: "late",
+            epoch: STATE.epoch,
+            price: 500_000,
+            size: 1_000_000,
+            account: "me",
+            time: 0,
+            side: "buy",
+          },
+          status: "submitted",
+          submissionPending: false,
+          seqId: null,
+        });
+      }
+      refreshPrivateState.mockImplementationOnce(async () => {
+        if (scenario === "new sweep") pause.sweepCount++;
+        if (scenario === "new move") pause.quietUntil += 1_000;
+        return scenario === "failed snapshot" ? null : 10n;
+      });
+      ctx.nextQuote = Date.now() + 60_000;
+      const step = runCoordinatorStep(ctx);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(refreshPrivateState).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await step;
+      expect(refreshPrivateState).toHaveBeenCalledOnce();
+      expect(STATE.sharpMovePause).toBe(scenario === "clean" ? null : pause);
+      expect(runQuoteMaintenance).toHaveBeenCalledTimes(scenario === "clean" ? 1 : 0);
+    },
+  );
 
   it("runs quote maintenance for an active asset", async () => {
     const promise = runCoordinatorStep(context());

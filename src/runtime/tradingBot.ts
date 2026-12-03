@@ -427,9 +427,12 @@ export class TradingBot {
       queue,
       this.abortController.signal,
       this.context,
+      () => this.sharpMove.requestSweep(),
     ).finally(async () => {
       this.running = false;
       await this.sharpMove.stop();
+      this.context.state.sharpMovePause = null;
+      this.context.state.makerQuoteReference = null;
     });
     logger.info("trading bot started", { assetId: CFG.ASSET_ID, epoch: STATE.epoch.toString() });
   }

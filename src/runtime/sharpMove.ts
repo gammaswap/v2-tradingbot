@@ -50,8 +50,10 @@ export class SharpMoveProtection {
       quietAnchorPrice: price,
       quietUntil: now + CFG.QUOTE_RESUME_QUIET_MS,
       sweepInFlight: false,
-      needsSweep: true,
+      needsSweep: false,
       nextSweepAt: now,
+      sweepCount: 0,
+      nextVerificationAt: now,
     };
     STATE.sharpMovePause = pause;
     logger.info("sharp fair-value move, cancelling maker quotes", {
@@ -59,6 +61,14 @@ export class SharpMoveProtection {
       reference: reference.price,
       price,
     });
+    this.requestSweep();
+  }
+
+  requestSweep(): void {
+    const pause = STATE.sharpMovePause;
+    if (!pause || !this.isCurrent(pause) || pause.needsSweep) return;
+    pause.needsSweep = true;
+    if (pause.sweepInFlight) return;
     const task = this.sweep(pause).finally(() => this.tasks.delete(task));
     this.tasks.add(task);
   }
@@ -74,6 +84,16 @@ export class SharpMoveProtection {
 
   private async sweep(pause: SharpMovePause): Promise<void> {
     while (this.isCurrent(pause) && pause.needsSweep) {
+      const wait = pause.nextSweepAt - Date.now();
+      if (wait > 0) {
+        try {
+          await delay(wait, undefined, { signal: this.controller.signal });
+        } catch (error) {
+          if (!this.controller.signal.aborted) throw error;
+        }
+        if (!this.isCurrent(pause)) return;
+      }
+      pause.sweepCount++;
       pause.needsSweep = false;
       pause.sweepInFlight = true;
       try {
@@ -95,14 +115,7 @@ export class SharpMoveProtection {
         }
       } finally {
         pause.sweepInFlight = false;
-      }
-      if (this.isCurrent(pause) && pause.needsSweep) {
         pause.nextSweepAt = Date.now() + RETRY_MS;
-        try {
-          await delay(RETRY_MS, undefined, { signal: this.controller.signal });
-        } catch (error) {
-          if (!this.controller.signal.aborted) throw error;
-        }
       }
     }
   }

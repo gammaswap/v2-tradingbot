@@ -19,6 +19,7 @@ import { Logger } from "../utils/logger.js";
 const logger = new Logger("marketData");
 
 type MarketContext = {
+  requestSweep?: () => void;
   localBook: LocalOrderBookState;
   bookReady: boolean;
   privateStream: PrivateStream;
@@ -35,9 +36,16 @@ function publishOwnUpdate(
   update: WebSocketMarketUpdate,
   trading: RuntimeEventQueue,
   state?: EpochOrderState,
+  requestSweep?: () => void,
 ): boolean {
   const effect = processOwnMarketUpdate(update, state);
   if (effect === "changed") {
+    if (
+      STATE.sharpMovePause?.epoch === update.epoch &&
+      (update.type === "order" || update.type === "trade") &&
+      STATE.pending.has(update.data.orderId)
+    )
+      requestSweep?.();
     trading.publish({
       type: "own-order-changed",
       epoch: update.epoch,
@@ -92,7 +100,7 @@ export function recoverPrivateStream(
       !STATE.ownOrders.orders.has(update.data.orderId)
     )
       return false;
-    if (!publishOwnUpdate(update, trading)) {
+    if (!publishOwnUpdate(update, trading, undefined, context.requestSweep)) {
       stream.requiredSnapshotSeq = update.seqId;
       return false;
     }
@@ -279,7 +287,8 @@ export async function runMarketDataLoop(
       }
 
       if (stream.seqId != null && update.seqId > stream.seqId) {
-        if (publishOwnUpdate(update, trading)) stream.seqId = update.seqId;
+        if (publishOwnUpdate(update, trading, undefined, context.requestSweep))
+          stream.seqId = update.seqId;
         else {
           stream.requiredSnapshotSeq = update.seqId;
           invalidate("own fill requires private snapshots", true);

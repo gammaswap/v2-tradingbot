@@ -54,6 +54,8 @@ export type SharpMovePause = {
   sweepInFlight: boolean;
   needsSweep: boolean;
   nextSweepAt: number;
+  sweepCount: number;
+  nextVerificationAt: number;
 };
 
 export type RuntimeState = {

@@ -1,6 +1,10 @@
 import { ZeroHash, type Wallet } from "ethers";
 import { expect, it, vi } from "vitest";
 import { createBotContext, runWithBotContext } from "../src/runtime/context.js";
+import { recoverPrivateStream } from "../src/runtime/marketData.js";
+import { RuntimeEventQueue } from "../src/runtime/events.js";
+import { createLocalOrderBookState, installBookSnapshot } from "../src/runtime/orderbookReducer.js";
+import { registerOwnOrder } from "../src/runtime/ownOrders.js";
 import { SharpMoveProtection } from "../src/runtime/sharpMove.js";
 
 const { cancel } = vi.hoisted(() => ({ cancel: vi.fn() }));
@@ -71,6 +75,75 @@ it("retries a failed sweep without requiring another oracle update", async () =>
       await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(2), { timeout: 2500 });
       expect(cancel.mock.calls[0][3]).not.toBe(cancel.mock.calls[1][3]);
       expect(bot.state.sharpMovePause?.needsSweep).toBe(false);
+    } finally {
+      await protection.stop();
+    }
+  });
+});
+
+it("sweeps a late own order replayed after the initial cancel-all", async () => {
+  const bot = context();
+  bot.config.ASSET_ID = "1";
+  await runWithBotContext(bot, async () => {
+    const protection = new SharpMoveProtection(wallet);
+    cancel.mockResolvedValue({ data: { status: "CANCELLED" } });
+    try {
+      registerOwnOrder({
+        id: "late",
+        account: "me",
+        epoch: 2n,
+        side: "buy",
+        size: 1_000_000,
+        price: 500_000,
+        time: 0,
+      });
+      protection.onFairValue(530_000);
+      await Promise.resolve();
+      const localBook = createLocalOrderBookState(1n);
+      installBookSnapshot(localBook, {
+        assetId: 1n,
+        epoch: 2n,
+        seqId: 11n,
+        ts: 0n,
+        bids: [],
+        asks: [],
+      });
+      const update = {
+        type: "order",
+        assetId: 1n,
+        epoch: 2n,
+        seqId: 11n,
+        ts: 1n,
+        data: {
+          orderId: "late",
+          size: 1_000_000n,
+          price: 500_000n,
+          arrivalTime: 1n,
+          side: "buy",
+          epoch: 2n,
+        },
+      } as const;
+      const privateStream = {
+        seqId: null,
+        requiredSnapshotSeq: 0n,
+        disconnected: false,
+        buffered: [update],
+      };
+      expect(
+        recoverPrivateStream(
+          {
+            localBook,
+            privateStream,
+            bookReady: true,
+            requestSweep: () => protection.requestSweep(),
+          },
+          10n,
+          new RuntimeEventQueue(),
+        ),
+      ).toBe(true);
+      expect(bot.state.pending.has("late")).toBe(true);
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(2), { timeout: 2500 });
+      expect(bot.state.sharpMovePause?.sweepCount).toBe(2);
     } finally {
       await protection.stop();
     }

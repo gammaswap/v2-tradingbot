@@ -2,6 +2,7 @@ import type { Wallet } from "ethers";
 import {
   RUNTIME_CFG as CFG,
   RUNTIME_STATE as STATE,
+  RUNTIME_ORDER_INTENTS as INTENTS,
   runWithBotContext,
   type BotContext,
 } from "./context.js";
@@ -29,6 +30,7 @@ import {
   type LocalOrderBookState,
 } from "./orderbookReducer.js";
 import { errorMessage, jitter, nowMs } from "../utils/utils.js";
+import type { SharpMovePause } from "./state.js";
 import { Logger } from "../utils/logger.js";
 
 const logger = new Logger("coordinator");
@@ -41,6 +43,7 @@ export type CoordinatorStepContext = {
   queue: RuntimeEventQueue;
   localBook: LocalOrderBookState;
   privateStream: PrivateStream;
+  requestSweep?: () => void;
   nextEpochCheck: number;
   nextPrivateRefresh: number;
   balanceRefreshPending: boolean;
@@ -56,23 +59,28 @@ export async function runRuntimeCoordinator(
   queue: RuntimeEventQueue,
   signal?: AbortSignal,
   botContext: BotContext = undefined as unknown as BotContext,
+  requestSweep?: () => void,
 ): Promise<void> {
   if (!botContext) {
-    return runCoordinatorLoop(wallet, queue, signal);
+    return runCoordinatorLoop(wallet, queue, signal, requestSweep);
   }
-  return runWithBotContext(botContext, () => runCoordinatorLoop(wallet, queue, signal));
+  return runWithBotContext(botContext, () =>
+    runCoordinatorLoop(wallet, queue, signal, requestSweep),
+  );
 }
 
 async function runCoordinatorLoop(
   wallet: Wallet,
   queue: RuntimeEventQueue,
   signal?: AbortSignal,
+  requestSweep?: () => void,
 ): Promise<void> {
   const controller = new AbortController();
   const tradingQueue = new RuntimeEventQueue();
   const context: CoordinatorStepContext = {
     wallet,
     queue: tradingQueue,
+    requestSweep,
     localBook: createLocalOrderBookState(BigInt(CFG.ASSET_ID)),
     privateStream: { seqId: null, buffered: [], disconnected: false, requiredSnapshotSeq: 0n },
     nextEpochCheck: 0,
@@ -147,12 +155,53 @@ async function refreshCoordinatorState(context: CoordinatorStepContext): Promise
   return baseline != null;
 }
 
+function verificationDeadline(context: CoordinatorStepContext): number {
+  const pause = STATE.sharpMovePause;
+  if (
+    !pause ||
+    pause.epoch !== STATE.epoch ||
+    context.privateStream.disconnected ||
+    context.localBook.closed ||
+    pause.sweepInFlight ||
+    pause.needsSweep ||
+    !hasFreshFairValue()
+  )
+    return Infinity;
+  return Math.max(pause.quietUntil, pause.nextVerificationAt);
+}
+
+function finishPauseVerification(context: CoordinatorStepContext, pause: SharpMovePause): void {
+  pause.nextVerificationAt = nowMs() + PRIVATE_REFRESH_MS;
+  if (STATE.pending.size > 0) return;
+  const intent = INTENTS.getOutstanding().find(
+    (intent) => intent.epoch === pause.epoch && intent.kind !== "cancel",
+  );
+  const submission = Array.from(STATE.ownOrders.orders.values()).find(
+    (order) => order.submissionPending || order.status === "submitted",
+  );
+  if (intent || submission) {
+    logger.warn(
+      "sharp-move resume waiting for order",
+      submission?.order.id ?? intent?.expectedOrderHash ?? intent?.intentId,
+    );
+    return;
+  }
+  STATE.sharpMovePause = null;
+  STATE.makerQuoteReference = null;
+  context.nextQuote = 0;
+}
+
 export async function runCoordinatorStep(context: CoordinatorStepContext): Promise<void> {
   const { queue, localBook, wallet } = context;
   const nextTradingAction = CFG.IS_TAKER ? context.nextAggression : context.nextQuote;
   const nextRefresh =
     context.privateStream.disconnected || localBook.closed ? Infinity : context.nextPrivateRefresh;
-  const nextAction = Math.min(context.nextEpochCheck, nextTradingAction, nextRefresh);
+  const nextAction = Math.min(
+    context.nextEpochCheck,
+    nextTradingAction,
+    nextRefresh,
+    verificationDeadline(context),
+  );
   await queue.wait(Math.max(0, nextAction - nowMs()));
 
   if (context.signal?.aborted) return;
@@ -214,7 +263,17 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   const wasWaitingForBalance = context.balanceRefreshPending;
   context.balanceRefreshPending ||= actions.activeFillOccurred;
 
+  const pause = STATE.sharpMovePause;
+  const verificationDue = pause != null && nowMs() >= verificationDeadline(context);
+  const verify =
+    verificationDue &&
+    !Array.from(STATE.ownOrders.orders.values()).some((order) => order.submissionPending);
+  if (verificationDue && !verify) pause.nextVerificationAt = nowMs() + EPOCH_CHECK_MS;
+  const sweepCount = pause?.sweepCount;
+  const quietUntil = pause?.quietUntil;
+  const bookVersion = localBook.resyncVersion;
   const fullRefreshDue =
+    verify ||
     epochNeedsRefresh ||
     (!context.privateStream.disconnected &&
       (actions.needsResync ||
@@ -225,6 +284,30 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   if (fullRefreshDue) {
     const refreshed = await refreshCoordinatorState(context);
     if (context.balanceRefreshPending) context.balanceRefreshPending = !refreshed;
+    if (
+      pause &&
+      pause === STATE.sharpMovePause &&
+      pause.epoch === STATE.epoch &&
+      !context.signal?.aborted
+    ) {
+      if (STATE.pending.size && !pause.sweepInFlight && !pause.needsSweep) context.requestSweep?.();
+      if (verify) {
+        const ready =
+          refreshed &&
+          nowMs() >= verificationDeadline(context) &&
+          sweepCount === pause.sweepCount &&
+          bookVersion === localBook.resyncVersion &&
+          context.privateStream.seqId != null &&
+          !localBook.needsResync &&
+          bookReady &&
+          context.assetReady &&
+          canTradeCurrentAsset(STATE) &&
+          STATE.book?.epoch === pause.epoch &&
+          quietUntil === pause.quietUntil;
+        if (ready) finishPauseVerification(context, pause);
+        else pause.nextVerificationAt = nowMs() + PRIVATE_REFRESH_MS;
+      }
+    }
   } else if (
     actions.activeFillOccurred &&
     !wasWaitingForBalance &&
