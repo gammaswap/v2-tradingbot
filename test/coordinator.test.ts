@@ -17,6 +17,7 @@ import type { Asset } from "../src/utils/types.js";
 const apiGetBook = vi.fn();
 vi.mock("../src/api/api.js", () => ({ apiGetBook }));
 
+const refreshAccountBalance = vi.fn();
 const refreshPrivateState = vi.fn().mockResolvedValue(undefined);
 const runAggression = vi.fn().mockResolvedValue(undefined);
 const runAssetEpochCheck = vi.fn().mockResolvedValue({ changed: false, resolved: false });
@@ -26,6 +27,7 @@ const cancelQuotesForExpiredEpoch = vi.fn().mockResolvedValue(undefined);
 vi.mock("../src/runtime/loops.js", () => ({
   cancelQuotesForExpiredEpoch,
   cancelQuotesWhileStale,
+  refreshAccountBalance,
   refreshPrivateState,
   runAggression,
   runAssetEpochCheck,
@@ -63,6 +65,7 @@ beforeEach(() => {
   // @ts-ignore
   RUNTIME_CFG.IS_TAKER = false;
   apiGetBook.mockReset();
+  refreshAccountBalance.mockResolvedValue(true);
   refreshPrivateState.mockClear();
   runAggression.mockClear();
   runAssetEpochCheck.mockClear();
@@ -105,6 +108,7 @@ function context() {
     },
     nextEpochCheck: 2_000_000_000_000,
     nextPrivateRefresh: Date.now() + 5_000,
+    balanceRefreshPending: false,
     nextQuote: 0,
     nextAggression: 2_000_000_000_000,
     bookReady: true,
@@ -258,13 +262,48 @@ describe("coordinator step", () => {
     expect(runQuoteMaintenance).not.toHaveBeenCalled();
   });
 
+  it("refreshes only balance for synchronized fills and keeps the reconciliation deadline", async () => {
+    const ctx = context();
+    const deadline = ctx.nextPrivateRefresh;
+    ctx.nextQuote = Date.now() + 60_000;
+    ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
+    ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
+    await runCoordinatorStep(ctx);
+    expect(refreshAccountBalance).toHaveBeenCalledOnce();
+    expect(refreshPrivateState).not.toHaveBeenCalled();
+    expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+    expect(ctx.nextPrivateRefresh).toBe(deadline);
+  });
+
+  it("holds placements after a failed balance request and requotes when reconciliation succeeds", async () => {
+    const ctx = context();
+    refreshAccountBalance.mockResolvedValueOnce(false);
+    ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
+    await runCoordinatorStep(ctx);
+    expect(ctx.nextPrivateRefresh).toBe(Date.now() + 1_000);
+    ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
+    await runCoordinatorStep(ctx);
+    expect(refreshAccountBalance).toHaveBeenCalledOnce();
+    expect(refreshPrivateState).not.toHaveBeenCalled();
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+
+    refreshPrivateState.mockResolvedValueOnce(11n);
+    const retry = runCoordinatorStep(ctx);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await retry;
+    expect(refreshPrivateState).toHaveBeenCalledOnce();
+    expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+  });
+
   it("coalesces a due refresh with own fills and a quote pass", async () => {
     const ctx = context();
+    refreshPrivateState.mockResolvedValueOnce(11n);
     ctx.nextPrivateRefresh = Date.now();
     ctx.nextQuote = Date.now() + 60_000;
     ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
     ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
     await runCoordinatorStep(ctx);
+    expect(refreshAccountBalance).not.toHaveBeenCalled();
     expect(refreshPrivateState).toHaveBeenCalledOnce();
     expect(runQuoteMaintenance).toHaveBeenCalledOnce();
     expect(ctx.nextPrivateRefresh).toBe(Date.now() + 5_000);
@@ -408,7 +447,9 @@ describe("coordinator step", () => {
       if (scenario.id === undefined || scenario.cursor === null)
         expect(stepContext.privateStream.seqId).toBeNull();
       await runCoordinatorStep(stepContext);
-      expect(refreshPrivateState).toHaveBeenCalled();
+      const recovery = scenario.id === undefined || scenario.cursor === null;
+      expect(refreshPrivateState).toHaveBeenCalledTimes(recovery ? 1 : 0);
+      expect(refreshAccountBalance).toHaveBeenCalledTimes(recovery ? 0 : 1);
       expect(STATE.invBase).toBe(scenario.expected);
     } finally {
       controller.abort();
@@ -630,7 +671,8 @@ describe("maker quote triggers from market updates", () => {
         ...(pricesChanged ? ["book-price-changed"] : []),
       ]);
       expect(runQuoteMaintenance).toHaveBeenCalledTimes(pricesChanged || ownFill ? 1 : 0);
-      expect(refreshPrivateState).toHaveBeenCalledTimes(ownFill ? 1 : 0);
+      expect(refreshPrivateState).not.toHaveBeenCalled();
+      expect(refreshAccountBalance).toHaveBeenCalledTimes(ownFill ? 1 : 0);
     } finally {
       controller.abort();
       market.wake();

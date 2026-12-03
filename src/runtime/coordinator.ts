@@ -8,6 +8,7 @@ import {
 import {
   cancelQuotesForExpiredEpoch,
   cancelQuotesWhileStale,
+  refreshAccountBalance,
   refreshPrivateState,
   runAggression,
   runAssetEpochCheck,
@@ -42,6 +43,7 @@ export type CoordinatorStepContext = {
   privateStream: PrivateStream;
   nextEpochCheck: number;
   nextPrivateRefresh: number;
+  balanceRefreshPending: boolean;
   nextQuote: number;
   nextAggression: number;
   bookReady: boolean;
@@ -75,6 +77,7 @@ async function runCoordinatorLoop(
     privateStream: { seqId: null, buffered: [], disconnected: false, requiredSnapshotSeq: 0n },
     nextEpochCheck: 0,
     nextPrivateRefresh: 0,
+    balanceRefreshPending: false,
     nextQuote: 0,
     nextAggression: 0,
     bookReady: false,
@@ -126,7 +129,7 @@ async function runCoordinatorLoop(
   }
 }
 
-async function refreshCoordinatorState(context: CoordinatorStepContext): Promise<void> {
+async function refreshCoordinatorState(context: CoordinatorStepContext): Promise<boolean> {
   const { localBook, privateStream } = context;
   const version = localBook.resyncVersion;
   const epoch = STATE.epoch;
@@ -141,6 +144,7 @@ async function refreshCoordinatorState(context: CoordinatorStepContext): Promise
   ) {
     recoverPrivateStream(context, baseline, context.queue);
   }
+  return baseline != null;
 }
 
 export async function runCoordinatorStep(context: CoordinatorStepContext): Promise<void> {
@@ -207,20 +211,39 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   }
 
   // Own fills update inventory over the stream. Available collateral still comes from HTTP.
-  if (
+  const wasWaitingForBalance = context.balanceRefreshPending;
+  context.balanceRefreshPending ||= actions.activeFillOccurred;
+
+  const fullRefreshDue =
     epochNeedsRefresh ||
     (!context.privateStream.disconnected &&
       (actions.needsResync ||
-        actions.ownTradeOccurred ||
+        actions.settlementRefreshDue ||
         (!localBook.closed &&
-          (context.privateStream.seqId == null || nowMs() >= context.nextPrivateRefresh))))
+          (context.privateStream.seqId == null || nowMs() >= context.nextPrivateRefresh))));
+
+  if (fullRefreshDue) {
+    const refreshed = await refreshCoordinatorState(context);
+    if (context.balanceRefreshPending) context.balanceRefreshPending = !refreshed;
+  } else if (
+    actions.activeFillOccurred &&
+    !wasWaitingForBalance &&
+    !localBook.closed &&
+    !context.privateStream.disconnected &&
+    context.privateStream.seqId != null
   ) {
-    await refreshCoordinatorState(context);
+    context.balanceRefreshPending = !(await refreshAccountBalance());
   }
+
+  if (context.balanceRefreshPending && (fullRefreshDue || !wasWaitingForBalance)) {
+    context.nextPrivateRefresh = Math.min(context.nextPrivateRefresh, nowMs() + EPOCH_CHECK_MS);
+  }
+  if (wasWaitingForBalance && !context.balanceRefreshPending) actions.quoteUpdateDue = true;
 
   context.bookReady =
     bookReady && !localBook.needsResync && !localBook.closed && STATE.book?.epoch === STATE.epoch;
   const tradingEnabled =
+    !context.balanceRefreshPending &&
     !context.signal?.aborted &&
     context.bookReady &&
     context.privateStream.seqId != null &&
@@ -261,13 +284,15 @@ function processEvents(
 ): {
   needsResync: boolean;
   quoteUpdateDue: boolean;
-  ownTradeOccurred: boolean;
+  activeFillOccurred: boolean;
+  settlementRefreshDue: boolean;
   oracleChanged: boolean;
   resolved: boolean;
 } {
   let needsResync = book.needsResync;
   let quoteUpdateDue = false;
-  let ownTradeOccurred = false;
+  let activeFillOccurred = false;
+  let settlementRefreshDue = false;
   let oracleChanged = false;
   let resolved = false;
 
@@ -279,7 +304,7 @@ function processEvents(
       resolved = true;
     } else if (event.type === "market-resolved" && STATE.settlingEpochs.has(event.epoch)) {
       resolved = true;
-      ownTradeOccurred = true;
+      settlementRefreshDue = true;
     } else if (event.type === "oracle-state-changed") {
       oracleChanged = true;
     } else if (
@@ -289,12 +314,19 @@ function processEvents(
     ) {
       quoteUpdateDue = true;
     } else if (event.type === "own-order-changed" && STATE.settlingEpochs.has(event.epoch)) {
-      ownTradeOccurred ||= event.trade;
+      settlementRefreshDue ||= event.trade;
     } else if (event.type === "own-order-changed" && event.epoch === STATE.epoch) {
       quoteUpdateDue = true;
-      ownTradeOccurred ||= event.trade;
+      activeFillOccurred ||= event.trade;
     }
   }
 
-  return { needsResync, quoteUpdateDue, ownTradeOccurred, oracleChanged, resolved };
+  return {
+    needsResync,
+    quoteUpdateDue,
+    activeFillOccurred,
+    settlementRefreshDue,
+    oracleChanged,
+    resolved,
+  };
 }

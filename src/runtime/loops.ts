@@ -40,7 +40,12 @@ import {
 } from "./strategy.js";
 import { Wallet, ZeroHash } from "ethers";
 import { markFairValueStale, refreshFairValueFromCachedOracle } from "./fairValue.js";
-import type { PendingOrder, AssetEpochCheckResult, BookSnapshot } from "../utils/types.js";
+import type {
+  ApiBalancesResponse,
+  PendingOrder,
+  AssetEpochCheckResult,
+  BookSnapshot,
+} from "../utils/types.js";
 import { TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { makeQuoteSlot, planOrders } from "./orderPlanner.js";
 import { canTradeCurrentAsset, isCurrentEpochExpired, isEpochResolved } from "./tradingGuards.js";
@@ -282,6 +287,27 @@ export async function runAssetEpochCheck(
   return result;
 }
 
+function applyBalanceSnapshot(balance: ApiBalancesResponse): void {
+  const accountBalance = protocolValueToSafeNumber(balance.balance, "account balance");
+  const availableBalance = protocolValueToSafeNumber(
+    balance.balance - balance.pending,
+    "available base balance",
+  );
+
+  STATE.accountBalance = accountBalance;
+  STATE.baseBal = availableBalance;
+}
+
+export async function refreshAccountBalance(): Promise<boolean> {
+  try {
+    applyBalanceSnapshot(await apiGetBalance());
+    return true;
+  } catch (error: unknown) {
+    logger.warn("account balance refresh failed:", errorMessage(error));
+    return false;
+  }
+}
+
 export async function refreshPrivateState(wallet: Wallet): Promise<bigint | null> {
   const epoch = STATE.epoch;
   logger.info(
@@ -309,11 +335,7 @@ export async function refreshPrivateState(wallet: Wallet): Promise<bigint | null
       return null;
 
     const ordersApplied = reconcileOwnOrderSnapshot(pendingResp, acknowledged);
-    STATE.accountBalance = protocolValueToSafeNumber(balance.balance, "account balance");
-    STATE.baseBal = protocolValueToSafeNumber(
-      balance.balance - balance.pending,
-      "available base balance",
-    );
+    applyBalanceSnapshot(balance);
     if (position.bookSeqId == null && !isEpochResolved(STATE, epoch)) return null;
     const positionApplied = applyPositionSnapshot(position);
     logger.info("trading state refreshed:", {
