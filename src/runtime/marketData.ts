@@ -276,9 +276,6 @@ export async function runMarketDataLoop(
         }
       } else if (result === "applied") {
         changed = true;
-        if (update.type === "trade") {
-          trading.publish({ type: "market-trade", update });
-        }
       }
 
       if (stream.seqId != null && update.seqId > stream.seqId) {

@@ -239,7 +239,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   if (
     tradingEnabled &&
     !CFG.IS_TAKER &&
-    (now >= context.nextQuote || actions.tradeOccurred || actions.needsResync || oracleRepriceDue)
+    (now >= context.nextQuote || actions.quoteUpdateDue || actions.needsResync || oracleRepriceDue)
   ) {
     const result = await runQuoteMaintenance(wallet, context.privateStream);
     if (result === "paused" && shouldPauseForFairValue(STATE.book)) {
@@ -260,13 +260,13 @@ function processEvents(
   events: RuntimeEvent[],
 ): {
   needsResync: boolean;
-  tradeOccurred: boolean;
+  quoteUpdateDue: boolean;
   ownTradeOccurred: boolean;
   oracleChanged: boolean;
   resolved: boolean;
 } {
   let needsResync = book.needsResync;
-  let tradeOccurred = false;
+  let quoteUpdateDue = false;
   let ownTradeOccurred = false;
   let oracleChanged = false;
   let resolved = false;
@@ -283,18 +283,18 @@ function processEvents(
     } else if (event.type === "oracle-state-changed") {
       oracleChanged = true;
     } else if (
-      event.type === "market-trade" &&
-      event.update.assetId === book.assetId &&
-      event.update.epoch === STATE.epoch
+      event.type === "book-price-changed" &&
+      event.assetId === book.assetId &&
+      event.epoch === STATE.epoch
     ) {
-      tradeOccurred = true;
+      quoteUpdateDue = true;
     } else if (event.type === "own-order-changed" && STATE.settlingEpochs.has(event.epoch)) {
       ownTradeOccurred ||= event.trade;
     } else if (event.type === "own-order-changed" && event.epoch === STATE.epoch) {
-      tradeOccurred = true;
+      quoteUpdateDue = true;
       ownTradeOccurred ||= event.trade;
     }
   }
 
-  return { needsResync, tradeOccurred, ownTradeOccurred, oracleChanged, resolved };
+  return { needsResync, quoteUpdateDue, ownTradeOccurred, oracleChanged, resolved };
 }

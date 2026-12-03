@@ -256,6 +256,7 @@ describe("coordinator step", () => {
   it("coalesces a due refresh with own fills and a quote pass", async () => {
     const ctx = context();
     ctx.nextPrivateRefresh = Date.now();
+    ctx.nextQuote = Date.now() + 60_000;
     ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
     ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
     await runCoordinatorStep(ctx);
@@ -263,6 +264,23 @@ describe("coordinator step", () => {
     expect(runQuoteMaintenance).toHaveBeenCalledOnce();
     expect(ctx.nextPrivateRefresh).toBe(Date.now() + 5_000);
   });
+
+  it.each([
+    { assetId: 1n, epoch: 1n, passes: 1 },
+    { assetId: 2n, epoch: 1n, passes: 0 },
+    { assetId: 1n, epoch: 0n, passes: 0 },
+  ])(
+    "handles book price changes for asset $assetId and epoch $epoch",
+    async ({ assetId, epoch, passes }) => {
+      const ctx = context();
+      ctx.nextQuote = Date.now() + 60_000;
+      ctx.queue.publish({ type: "book-price-changed", assetId, epoch });
+      ctx.queue.publish({ type: "book-price-changed", assetId, epoch });
+      await runCoordinatorStep(ctx);
+      expect(runQuoteMaintenance).toHaveBeenCalledTimes(passes);
+      expect(refreshPrivateState).not.toHaveBeenCalled();
+    },
+  );
 
   it("cancels resting quotes while the reference price is stale", async () => {
     const promise = runCoordinatorStep(context());
@@ -533,6 +551,20 @@ describe("market-data snapshot recovery", () => {
       market.publish(order(15n, 390_000n));
       await vi.advanceTimersByTimeAsync(0);
       expect(STATE.book?.seqId).toBe(15n);
+      expect(ctx.queue.drain()).toEqual([]);
+
+      const resting = order(15n, 390_000n).update;
+      market.publish({
+        type: "market",
+        update: {
+          ...resting,
+          type: "trade",
+          seqId: 16n,
+          data: { ...resting.data, id: 1n, fill: 500_000n, fillPrice: resting.data.price },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.localBook.orders.get("order-15")?.size).toBe(500_000);
       expect(ctx.queue.drain()).toEqual([]);
     } finally {
       controller.abort();
