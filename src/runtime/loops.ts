@@ -422,10 +422,10 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
 }
 
 function quotePricesMoved(previous: readonly number[], current: readonly number[]): boolean {
-  const oneCent = 10 * PROTOCOL_TICK_SIZE;
+  const repriceThreshold = CFG.QUOTE_REPRICE_TICKS * PROTOCOL_TICK_SIZE;
   return (
     previous.length !== current.length ||
-    previous.some((price, index) => Math.abs(price - current[index]) >= oneCent)
+    previous.some((price, index) => Math.abs(price - current[index]) >= repriceThreshold)
   );
 }
 

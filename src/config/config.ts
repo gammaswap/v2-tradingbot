@@ -291,6 +291,10 @@ export function validateRiskConfiguration(config = CFG): string[] {
     }
   }
 
+  if (!Number.isSafeInteger(config.QUOTE_REPRICE_TICKS) || config.QUOTE_REPRICE_TICKS <= 0) {
+    errors.push("QUOTE_REPRICE_TICKS must be a positive safe integer");
+  }
+
   if (
     !Number.isSafeInteger(config.FAIR_VALUE_MIN_EDGE_TICKS) ||
     config.FAIR_VALUE_MIN_EDGE_TICKS < 0
@@ -569,6 +573,7 @@ function buildConfig() {
     LADDER_PRICE_MODEL: envNum("LADDER_PRICE_MODEL", 1),
     // Base interval, in milliseconds, between passive quote-maintenance
     // passes.
+    QUOTE_REPRICE_TICKS: envNum("QUOTE_REPRICE_TICKS", 10),
     QUOTE_LOOP_MS: envNum("QUOTE_LOOP_MS", 10000),
     // Maximum random timing adjustment, in milliseconds, applied to the quote
     // loop interval to avoid a perfectly predictable schedule.

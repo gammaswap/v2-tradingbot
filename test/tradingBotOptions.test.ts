@@ -53,6 +53,8 @@ describe("TradingBot options", () => {
   });
 
   it.each([
+    [{ quote: { repriceTicks: 0 } }, "QUOTE_REPRICE_TICKS"],
+    [{ quote: { repriceTicks: 1.5 } }, "QUOTE_REPRICE_TICKS"],
     [{ quote: { quoteLoopMs: 0 } }, "QUOTE_LOOP_MS"],
     [{ fairValue: { volatility: -0.1 } }, "FAIR_VALUE_VOL"],
     [{ risk: { inventoryMaxAbs: NaN } }, "INV_MAX_ABS"],

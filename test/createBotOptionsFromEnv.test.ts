@@ -22,6 +22,15 @@ afterEach(() => {
   vi.resetModules();
 });
 
+it.each([
+  [undefined, 10],
+  ["20", 20],
+] as const)("forwards quote repricing ticks from the environment (%s)", async (value, expected) => {
+  vi.stubEnv("QUOTE_REPRICE_TICKS", value);
+  const { createBotOptionsFromEnvironment } = await import("../src/app/createBotOptionsFromEnv.js");
+  expect(createBotOptionsFromEnvironment().quote?.repriceTicks).toBe(expected);
+});
+
 describe("oracle notification environment forwarding", () => {
   it.each([
     [undefined, undefined, 2, 500],

@@ -103,11 +103,12 @@ export function shouldCancelReplace(
   newPrice: number,
   newSize: number,
 ): boolean {
-  const oneCent = 10 * PROTOCOL_TICK_SIZE;
+  const repriceThreshold = CFG.QUOTE_REPRICE_TICKS * PROTOCOL_TICK_SIZE;
   const sizeTolerance = 10_000_000;
 
   return (
-    Math.abs(order.price - newPrice) >= oneCent || Math.abs(order.size - newSize) > sizeTolerance
+    Math.abs(order.price - newPrice) >= repriceThreshold ||
+    Math.abs(order.size - newSize) > sizeTolerance
   );
 }
 

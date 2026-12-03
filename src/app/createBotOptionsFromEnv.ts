@@ -73,6 +73,7 @@ export function createBotOptionsFromEnvironment(): TradingBotOptions {
       extremePushProbability: CFG.EXTREME_PUSH_PROB,
     },
     quote: {
+      repriceTicks: CFG.QUOTE_REPRICE_TICKS,
       quoteLoopMs: CFG.QUOTE_LOOP_MS,
       quoteJitterMs: CFG.QUOTE_JITTER_MS,
       orderFailureCooldownMs: CFG.ORDER_FAILURE_COOLDOWN_MS,

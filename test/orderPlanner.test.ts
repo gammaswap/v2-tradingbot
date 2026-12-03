@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createBotContext, runWithBotContext } from "../src/runtime/context.js";
 import { planOrders } from "../src/runtime/orderPlanner.js";
 import type { PendingOrder } from "../src/utils/types.js";
 
@@ -62,6 +63,18 @@ describe("order planning", () => {
   ])("plans %i as a target with %i replacements", (target, count) => {
     const result = planOrders([order("one", "buy")], [target], [1_000_000], "buy", 10_000_000);
     expect(result.cancelReplaces).toHaveLength(count);
+  });
+
+  it("uses the bot's configured two-cent threshold", () => {
+    runWithBotContext(createBotContext({ QUOTE_REPRICE_TICKS: 20 }), () => {
+      const resting = [order("one", "buy")];
+      expect(
+        planOrders(resting, [419_000], [1_000_000], "buy", 10_000_000).cancelReplaces,
+      ).toHaveLength(0);
+      expect(
+        planOrders(resting, [420_000], [1_000_000], "buy", 10_000_000).cancelReplaces,
+      ).toHaveLength(1);
+    });
   });
 
   it("uses sell-side margin when adding sell orders", () => {
