@@ -481,7 +481,7 @@ describe("coordinator step", () => {
 });
 
 describe("market-data snapshot recovery", () => {
-  function order(seqId: bigint) {
+  function order(seqId: bigint, price = 400_000n) {
     return {
       type: "market",
       update: {
@@ -492,7 +492,7 @@ describe("market-data snapshot recovery", () => {
         data: {
           orderId: `order-${seqId}`,
           side: "buy",
-          price: 400_000n,
+          price,
           size: 1_000_000n,
           arrivalTime: 1n,
           epoch: 1n,
@@ -500,6 +500,46 @@ describe("market-data snapshot recovery", () => {
       },
     } as any;
   }
+
+  it("publishes one price change per drain when the external best moves behind our bid", async () => {
+    const ctx = context();
+    const market = new RuntimeEventQueue();
+    const controller = new AbortController();
+    registerOwnOrder({
+      id: "order-11",
+      epoch: 1n,
+      side: "buy",
+      price: 500_000,
+      size: 1_000_000,
+      time: 1,
+      account: "me",
+    });
+    const task = runMarketDataLoop(ctx, market, ctx.queue, controller.signal);
+    const notification = { type: "book-price-changed", assetId: 1n, epoch: 1n };
+    try {
+      market.publish(order(11n, 500_000n));
+      market.publish(order(12n, 400_000n));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.queue.drain().filter((e) => e.type === "book-price-changed")).toEqual([
+        notification,
+      ]);
+
+      market.publish(order(13n, 410_000n));
+      market.publish(order(14n, 420_000n));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(STATE.book?.bids[0]?.price).toBe(500_000);
+      expect(ctx.queue.drain()).toEqual([notification]);
+
+      market.publish(order(15n, 390_000n));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(STATE.book?.seqId).toBe(15n);
+      expect(ctx.queue.drain()).toEqual([]);
+    } finally {
+      controller.abort();
+      market.wake();
+      await task;
+    }
+  });
 
   it.each([true, false])(
     "replays a fill across different snapshot boundaries (position behind=%s)",

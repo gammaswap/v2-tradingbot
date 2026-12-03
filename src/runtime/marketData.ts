@@ -2,7 +2,7 @@ import type { WebSocketMarketUpdate } from "@gammaswap/v2-exchange-sdk";
 import { processOwnMarketUpdate, resolveOwnOrderEpoch } from "./ownOrders.js";
 import type { SettlingEpoch, EpochOrderState } from "./state.js";
 import { apiGetBook } from "../api/api.js";
-import { RUNTIME_STATE as STATE } from "./context.js";
+import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE } from "./context.js";
 import { RuntimeEventQueue } from "./events.js";
 import {
   applyMarketUpdate,
@@ -11,7 +11,8 @@ import {
   installBookSnapshot,
   type LocalOrderBookState,
 } from "./orderbookReducer.js";
-import { midPrice } from "./strategy.js";
+import { bestBidAsk, midPrice } from "./strategy.js";
+import type { BookSnapshot } from "../utils/types.js";
 import { errorMessage, nowMs } from "../utils/utils.js";
 import { Logger } from "../utils/logger.js";
 
@@ -103,10 +104,23 @@ export function recoverPrivateStream(
   return true;
 }
 
-function publishLocalBook(book: LocalOrderBookState): void {
-  STATE.book = buildBookSnapshot(book);
-  STATE.lastMid = midPrice(STATE.book);
+function makerBookPrices(book: BookSnapshot) {
+  const displayed = bestBidAsk(book);
+  const external = STATE.pending.size ? bestBidAsk(book, new Set(STATE.pending.keys())) : displayed;
+  return {
+    bid: displayed.bid,
+    ask: displayed.ask,
+    externalBid: external.bid,
+    externalAsk: external.ask,
+  };
+}
+
+function publishLocalBook(book: LocalOrderBookState): BookSnapshot {
+  const snapshot = buildBookSnapshot(book);
+  STATE.book = snapshot;
+  STATE.lastMid = midPrice(snapshot);
   STATE.bookUpdatedAtMs = nowMs();
+  return snapshot;
 }
 
 export async function resyncBook(
@@ -179,6 +193,7 @@ export async function runMarketDataLoop(
     if (signal.aborted) break;
 
     let changed = false;
+    let pricesBefore: ReturnType<typeof makerBookPrices> | undefined;
 
     for (const event of input.drain()) {
       if (event.type === "oracle-state-changed") {
@@ -249,6 +264,9 @@ export async function runMarketDataLoop(
         update.seqId <= book.seqId;
 
       const wasSynchronized = !book.needsResync;
+      if (!CFG.IS_TAKER && !pricesBefore && wasSynchronized && STATE.book?.epoch === update.epoch) {
+        pricesBefore = makerBookPrices(STATE.book);
+      }
       const result = coveredByBook ? "duplicate" : applyMarketUpdate(book, update);
 
       if (result === "buffered" || result === "invalid") {
@@ -278,7 +296,22 @@ export async function runMarketDataLoop(
     }
 
     if (changed && !book.needsResync && !book.closed && book.epoch === STATE.epoch) {
-      publishLocalBook(book);
+      const snapshot = publishLocalBook(book);
+      if (pricesBefore) {
+        const after = makerBookPrices(snapshot);
+        if (
+          pricesBefore.bid !== after.bid ||
+          pricesBefore.ask !== after.ask ||
+          pricesBefore.externalBid !== after.externalBid ||
+          pricesBefore.externalAsk !== after.externalAsk
+        ) {
+          trading.publish({
+            type: "book-price-changed",
+            assetId: snapshot.assetId,
+            epoch: snapshot.epoch,
+          });
+        }
+      }
     }
   }
 }
