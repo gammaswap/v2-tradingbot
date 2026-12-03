@@ -422,11 +422,10 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
 }
 
 function quotePricesMoved(previous: readonly number[], current: readonly number[]): boolean {
-  // Matches the current default price tolerance in shouldCancelReplace().
-  const tolerance = PROTOCOL_TICK_SIZE * 10; // This could potentially be a config variable
+  const oneCent = 10 * PROTOCOL_TICK_SIZE;
   return (
     previous.length !== current.length ||
-    previous.some((price, index) => Math.abs(price - current[index]) > tolerance)
+    previous.some((price, index) => Math.abs(price - current[index]) >= oneCent)
   );
 }
 

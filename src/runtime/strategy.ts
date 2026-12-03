@@ -99,18 +99,16 @@ export function shouldPauseForAggression(book: BookSnapshot | null = STATE.book)
 }
 
 export function shouldCancelReplace(
-  o: PendingOrder,
+  order: PendingOrder,
   newPrice: number,
   newSize: number,
-  tolTicks: number = 1,
 ): boolean {
-  const tol = PROTOCOL_TICK_SIZE * tolTicks + 1; //1e-12;
-  const tolSize = 10000 * 1000; // 10 USD = $0.01 x 1000
-  if (Math.abs(o.price - newPrice) <= tol && Math.abs(o.size - newSize) <= tolSize) {
-    return false;
-  }
+  const oneCent = 10 * PROTOCOL_TICK_SIZE;
+  const sizeTolerance = 10_000_000;
 
-  return true;
+  return (
+    Math.abs(order.price - newPrice) >= oneCent || Math.abs(order.size - newSize) > sizeTolerance
+  );
 }
 
 export function referencePrice(

@@ -54,6 +54,16 @@ describe("order planning", () => {
     ]);
   });
 
+  it.each([
+    [391_000, 0],
+    [409_000, 0],
+    [390_000, 1],
+    [410_000, 1],
+  ])("plans %i as a target with %i replacements", (target, count) => {
+    const result = planOrders([order("one", "buy")], [target], [1_000_000], "buy", 10_000_000);
+    expect(result.cancelReplaces).toHaveLength(count);
+  });
+
   it("uses sell-side margin when adding sell orders", () => {
     const result = planOrders([], [800_000], [1_000_000], "sell", 300_000);
 
