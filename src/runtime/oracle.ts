@@ -19,7 +19,10 @@ export type OracleFeed = {
   waitForFirstPrice(timeoutMs?: number): Promise<boolean>;
 };
 
-export async function startOracleFeed(queue: RuntimeEventQueue): Promise<OracleFeed> {
+export async function startOracleFeed(
+  queue: RuntimeEventQueue,
+  onFairValue?: (price: number) => void,
+): Promise<OracleFeed> {
   // TradingBot starts this function for every bot so feed cleanup and the
   // first-price lifecycle use one consistent interface. When fair value is
   // disabled, no websocket or subscription is created; a no-op feed is
@@ -74,6 +77,8 @@ export async function startOracleFeed(queue: RuntimeEventQueue): Promise<OracleF
 
         // Immediately updates oracle price, receipt time, and fair value.
         const estimate = updateFairValueFromOracle(update.price, update.ts);
+
+        if (estimate) onFairValue?.(estimate.protocolPrice);
 
         notifyFirstPrice();
 

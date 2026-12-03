@@ -21,6 +21,7 @@ import {
   roundToOrderLot,
 } from "../utils/utils.js";
 import {
+  hasFreshFairValue,
   midPrice,
   referencePrice,
   shouldPauseForFairValue,
@@ -576,6 +577,11 @@ export async function runQuoteMaintenance(
   const cancelReplaces = buyCancelReplaces.concat(sellCancelReplaces);
   const beforeReplacements = checkBatch();
   if (beforeReplacements !== "current") return beforeReplacements;
+
+  STATE.makerQuoteReference =
+    hasFreshFairValue() && STATE.fairValue
+      ? { epoch: batchEpoch, price: STATE.fairValue.protocolPrice }
+      : null;
 
   await submitQuoteGroup(cancelReplaces, async (instr) => {
     const quoteSlot = instr.quoteSlot ?? makeQuoteSlot(instr.side, instr.price);

@@ -820,6 +820,8 @@ describe("active quote batches", () => {
       expect(new Set(intents.map((intent) => intent.nonce)).size).toBe(count);
       setFairValue(600_000);
 
+      expect(botContext.state.makerQuoteReference).toEqual({ epoch: 4n, price: 500_000 });
+
       // Complete the last request first.
       responses[count - 1].resolve(kind === "place" ? accepted : replaced);
       await vi.advanceTimersByTimeAsync(0);

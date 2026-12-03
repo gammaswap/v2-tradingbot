@@ -47,7 +47,18 @@ export type EpochOrderState = Pick<
 >;
 export type SettlingEpoch = { state: EpochOrderState; streamSeq: bigint | null };
 
+export type SharpMovePause = {
+  epoch: bigint;
+  quietAnchorPrice: number;
+  quietUntil: number;
+  sweepInFlight: boolean;
+  needsSweep: boolean;
+  nextSweepAt: number;
+};
+
 export type RuntimeState = {
+  makerQuoteReference: { epoch: bigint; price: number } | null;
+  sharpMovePause: SharpMovePause | null;
   settlingEpochs: Map<bigint, SettlingEpoch>;
   asset: Asset | null;
   periodLength: number | null;
@@ -150,6 +161,8 @@ export function createInitialState(config = CFG): RuntimeState {
     epoch: 0n,
     lastMid: config.AGGRESSION_CENTER_PRICE,
     quoteModel: null,
+    makerQuoteReference: null,
+    sharpMovePause: null,
     fairValue: null,
     oracle: {
       symbolId: "",
