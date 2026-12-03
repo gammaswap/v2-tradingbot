@@ -1,4 +1,9 @@
 import { registerOwnOrder, reconcileOwnOrderSnapshot } from "../src/runtime/ownOrders.js";
+import type {
+  WebSocketOrderUpdate,
+  WebSocketTradeUpdate,
+  WebSocketCancelUpdate,
+} from "@gammaswap/v2-exchange-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RuntimeEventQueue } from "../src/runtime/events.js";
 import {
@@ -496,6 +501,143 @@ describe("coordinator step", () => {
       expect(runAggression).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("maker quote triggers from market updates", () => {
+  function place(seqId: bigint, side: "buy" | "sell", price: bigint): WebSocketOrderUpdate {
+    return {
+      type: "order",
+      assetId: 1n,
+      epoch: 1n,
+      seqId,
+      data: {
+        orderId: `order-${seqId}`,
+        assetId: 1n,
+        epoch: 1n,
+        side,
+        price,
+        size: 1_000_000n,
+        arrivalTime: seqId,
+        tif: "GTC",
+        type: "LIMIT",
+      },
+    };
+  }
+
+  function fill(order: WebSocketOrderUpdate, size: bigint): WebSocketTradeUpdate {
+    return {
+      ...order,
+      type: "trade",
+      seqId: 14n,
+      data: { ...order.data, id: 1n, fill: size, fillPrice: order.data.price },
+    };
+  }
+
+  function cancel(seqId: bigint, order: WebSocketOrderUpdate): WebSocketCancelUpdate {
+    return {
+      type: "cancel",
+      assetId: 1n,
+      epoch: 1n,
+      seqId,
+      data: {
+        assetId: 1n,
+        epoch: 1n,
+        orderId: `cancel-${seqId}`,
+        cancelId: order.data.orderId,
+        arrivalTime: seqId,
+      },
+    };
+  }
+
+  const ownBid = place(11n, "buy", 500_000n);
+  const externalBid = place(12n, "buy", 490_000n);
+  const externalAsk = place(13n, "sell", 520_000n);
+  const improvedBid = place(14n, "buy", 510_000n);
+
+  it.each([
+    {
+      name: "public partial fill at the best ask",
+      updates: [fill(externalAsk, 250_000n)],
+      pricesChanged: false,
+      ownFill: 0,
+    },
+    { name: "improved displayed bid", updates: [improvedBid], pricesChanged: true, ownFill: 0 },
+    {
+      name: "cancellation of the last ask",
+      updates: [cancel(14n, externalAsk)],
+      pricesChanged: true,
+      ownFill: 0,
+    },
+    {
+      name: "external bid improves behind our bid",
+      updates: [place(14n, "buy", 495_000n)],
+      pricesChanged: true,
+      ownFill: 0,
+    },
+    {
+      name: "prices return to their starting values in one drain",
+      updates: [improvedBid, cancel(15n, improvedBid)],
+      pricesChanged: false,
+      ownFill: 0,
+    },
+    {
+      name: "own partial fill at unchanged prices",
+      updates: [fill(ownBid, 250_000n)],
+      pricesChanged: false,
+      ownFill: 250_000,
+    },
+    {
+      name: "own full fill moves the best bid",
+      updates: [fill(ownBid, 1_000_000n)],
+      pricesChanged: true,
+      ownFill: 1_000_000,
+    },
+  ])("$name", async ({ updates, pricesChanged, ownFill }) => {
+    const ctx = context();
+    ctx.nextQuote = Date.now() + 60_000;
+    const startingInventory = STATE.invBase;
+    STATE.inventorySeq = { epoch: 1n, seqId: 10n };
+    registerOwnOrder({
+      id: ownBid.data.orderId,
+      epoch: 1n,
+      side: "buy",
+      price: 500_000,
+      size: 1_000_000,
+      time: 11,
+      account: "me",
+    });
+    const market = new RuntimeEventQueue();
+    const controller = new AbortController();
+    const task = runMarketDataLoop(ctx, market, ctx.queue, controller.signal);
+    try {
+      for (const update of [ownBid, externalBid, externalAsk])
+        market.publish({ type: "market", update });
+      await vi.advanceTimersByTimeAsync(0);
+      ctx.queue.drain(); // Discard notifications from establishing the initial book.
+
+      const notifications = vi.spyOn(ctx.queue, "publish");
+      const step = runCoordinatorStep(ctx);
+      for (const update of updates) market.publish({ type: "market", update });
+      await vi.advanceTimersByTimeAsync(0);
+      ctx.queue.wake(); // Finish a quiet step without advancing the quote deadline.
+      await step;
+
+      expect(STATE.book?.seqId).toBe(updates[updates.length - 1].seqId);
+      expect(STATE.invBase).toBe(startingInventory + ownFill);
+      const events = notifications.mock.calls.map(([event]) => event.type);
+      expect(events).toEqual([
+        ...(ownFill ? ["own-order-changed"] : []),
+        ...(pricesChanged ? ["book-price-changed"] : []),
+      ]);
+      expect(runQuoteMaintenance).toHaveBeenCalledTimes(pricesChanged || ownFill ? 1 : 0);
+      expect(refreshPrivateState).toHaveBeenCalledTimes(ownFill ? 1 : 0);
+    } finally {
+      controller.abort();
+      market.wake();
+      await task;
+      STATE.invBase = startingInventory;
+    }
+  });
 });
 
 describe("market-data snapshot recovery", () => {
