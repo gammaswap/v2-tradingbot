@@ -5,6 +5,8 @@ import type {
   WebSocketTradeUpdate,
 } from "@gammaswap/v2-exchange-sdk";
 import { createBotContext, runWithBotContext } from "../src/runtime/context.js";
+import { orderReservations } from "../src/runtime/accountBalance.js";
+import { retainUnresolvedEpoch } from "../src/runtime/state.js";
 import {
   applyOwnOrderUpdate,
   finishOwnOrderSubmission,
@@ -82,6 +84,66 @@ function cancelled(seqId = 12n, cancelId = "order-1"): WebSocketCancelUpdate {
 }
 
 describe("own order tracking", () => {
+  it("transfers a submission hold to resting margin and releases it on a self-trade", () => {
+    const bot = context();
+    runWithBotContext(bot, () => {
+      const reservations = () => orderReservations(bot.state, bot.orderIntents.getOutstanding());
+      const buy = order({ size: 10_000_000 });
+      const intent = bot.orderIntents.getOrCreate({
+        kind: "place",
+        assetId: "1",
+        epoch: buy.epoch,
+        slot: "bid",
+        side: buy.side,
+        price: buy.price,
+        size: buy.size,
+      });
+      prepareOwnOrder(intent, buy.id);
+      finishOwnOrderSubmission(buy.id);
+      prepareOwnOrder(intent, buy.id);
+      expect(reservations()).toEqual({ confirmed: 0n, submitted: 4_000_000n });
+      processOwnMarketUpdate(opened(11n, buy));
+      expect(reservations()).toEqual({ confirmed: 4_000_000n, submitted: 0n });
+
+      bot.state.accountBalance = 20_000_000;
+      bot.state.invBase = 5_000_000;
+      bot.state.inventorySeq = { epoch: buy.epoch, seqId: 11n };
+      const stp = trade(12n, 3_000_000n);
+      stp.data.id = 0n;
+      expect(processOwnMarketUpdate(stp)).toBe("changed");
+      expect(reservations()).toEqual({ confirmed: 2_800_000n, submitted: 0n });
+      expect(bot.state.invBase).toBe(5_000_000);
+      expect(bot.state.accountBalance).toBe(20_000_000);
+      processOwnMarketUpdate(cancelled(13n));
+      expect(reservations()).toEqual({ confirmed: 0n, submitted: 0n });
+    });
+  });
+
+  it("includes resting and submitted sell margin in a settling epoch", () => {
+    const bot = context();
+    runWithBotContext(bot, () => {
+      const sell = order({ side: "sell", size: 2_000_001 });
+      reconcileOwnOrderSnapshot(snapshot(10n, [], [sell]));
+      const intent = bot.orderIntents.getOrCreate({
+        kind: "cancel-replace",
+        assetId: "1",
+        epoch: sell.epoch,
+        slot: "ask",
+        side: sell.side,
+        price: 300_000,
+        size: sell.size,
+        targetOrderHash: sell.id,
+      });
+      prepareOwnOrder(intent, "replacement");
+      retainUnresolvedEpoch(bot.state, 10n);
+      bot.state.epoch = 4n;
+      expect(orderReservations(bot.state, bot.orderIntents.getOutstanding())).toEqual({
+        confirmed: 1_200_001n,
+        submitted: 200_000n,
+      });
+    });
+  });
+
   it("registers ownership without treating a prepared order as accepted", () => {
     const bot = context();
     runWithBotContext(bot, () => {
