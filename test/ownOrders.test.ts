@@ -5,7 +5,11 @@ import type {
   WebSocketTradeUpdate,
 } from "@gammaswap/v2-exchange-sdk";
 import { createBotContext, runWithBotContext } from "../src/runtime/context.js";
-import { orderReservations } from "../src/runtime/accountBalance.js";
+import {
+  acceptBalanceSnapshot,
+  orderReservations,
+  projectedBalance,
+} from "../src/runtime/accountBalance.js";
 import { retainUnresolvedEpoch } from "../src/runtime/state.js";
 import {
   applyOwnOrderUpdate,
@@ -84,6 +88,40 @@ function cancelled(seqId = 12n, cancelId = "order-1"): WebSocketCancelUpdate {
 }
 
 describe("own order tracking", () => {
+  it("requires a balance snapshot covering the newest settled fill independently of inventory", () => {
+    const bot = context();
+    runWithBotContext(bot, () => {
+      const tracking = bot.state.balanceTracking;
+      const balance = { account: bot.state.account, ts: 1, pending: 0n, balance: 500n };
+      acceptBalanceSnapshot(tracking, { ...balance, txId: 98n });
+      registerOwnOrder(order());
+      bot.state.inventorySeq = { epoch: 3n, seqId: 20n };
+
+      const first = trade(11n);
+      first.data.id = 99n;
+      const second = trade(12n);
+      processOwnMarketUpdate(first);
+      processOwnMarketUpdate(second);
+      processOwnMarketUpdate(first);
+      expect(bot.state.invBase).toBe(0);
+      expect(projectedBalance(tracking)).toBeNull();
+
+      acceptBalanceSnapshot(tracking, { ...balance, txId: 99n });
+      expect(projectedBalance(tracking)).toBeNull();
+      acceptBalanceSnapshot(tracking, { ...balance, txId: 100n, balance: 300n });
+      processOwnMarketUpdate(second);
+      acceptBalanceSnapshot(tracking, { ...balance, txId: 98n });
+      expect(projectedBalance(tracking)).toBe(300n);
+
+      const selfTrade = trade(13n, 100_000n);
+      selfTrade.data.id = 0n;
+      processOwnMarketUpdate(selfTrade);
+      expect(projectedBalance(tracking)).toBe(300n);
+      acceptBalanceSnapshot(tracking, balance);
+      expect(projectedBalance(tracking)).toBeNull();
+    });
+  });
+
   it("transfers a submission hold to resting margin and releases it on a self-trade", () => {
     const bot = context();
     runWithBotContext(bot, () => {

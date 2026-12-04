@@ -1,3 +1,4 @@
+import { acceptBalanceSnapshot } from "./accountBalance.js";
 import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE } from "./context.js";
 import {
   apiCancelOrder,
@@ -300,6 +301,7 @@ function applyBalanceSnapshot(balance: ApiBalancesResponse): void {
     "available base balance",
   );
 
+  acceptBalanceSnapshot(STATE.balanceTracking, balance);
   STATE.accountBalance = accountBalance;
   STATE.baseBal = availableBalance;
 }
@@ -1071,6 +1073,7 @@ export async function runAggression(wallet: Wallet) {
     });
 
     const balance = await apiGetBalance();
+    acceptBalanceSnapshot(STATE.balanceTracking, balance);
     STATE.baseBal = protocolValueToSafeNumber(
       balance.balance - balance.pending,
       "available base balance",

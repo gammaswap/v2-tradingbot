@@ -1,3 +1,4 @@
+import type { BalanceTracking } from "./accountBalance.js";
 import { CFG } from "../config/config.js";
 import { decodeAssetId, getSymbolIdFromAssetId } from "../utils/assetIdUtils.js";
 import type { Asset, BookSnapshot, PendingOrder, OrderKey } from "../utils/types.js";
@@ -72,6 +73,7 @@ export type RuntimeState = {
   pendingSells: TreeMap<OrderKey, PendingOrder>;
   localOrderTs: Map<string, number>;
   ownOrders: OwnOrderTrackingState;
+  balanceTracking: BalanceTracking;
   accountBalance: number;
   baseBal: number;
   invBase: number;
@@ -156,6 +158,7 @@ export function createInitialState(config = CFG): RuntimeState {
     book: null,
     bookUpdatedAtMs: 0,
     localOrderTs: new Map(),
+    balanceTracking: { snapshot: null, requiredTxId: 0n, snapshotUsable: false },
     accountBalance: 0,
     baseBal: 0,
     resolvedEpoch: null,

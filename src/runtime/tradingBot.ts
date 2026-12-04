@@ -1,3 +1,4 @@
+import { acceptBalanceSnapshot } from "./accountBalance.js";
 import { Wallet, ZeroAddress, isAddress } from "ethers";
 import {
   DEFAULT_CFG,
@@ -391,6 +392,7 @@ export class TradingBot {
     if (!applyPositionSnapshot(position)) {
       throw new Error("Unable to initialize inventory from the position snapshot");
     }
+    acceptBalanceSnapshot(STATE.balanceTracking, balance);
     STATE.accountBalance = protocolValueToSafeNumber(balance.balance, "account balance");
     STATE.baseBal = protocolValueToSafeNumber(
       balance.balance - balance.pending,

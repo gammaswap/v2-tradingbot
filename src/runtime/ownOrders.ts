@@ -1,3 +1,4 @@
+import { recordBalanceFill } from "./accountBalance.js";
 import type { WebSocketMarketUpdate } from "@gammaswap/v2-exchange-sdk";
 import type { ApiPendingResponse, PendingOrder } from "../utils/types.js";
 import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
@@ -296,6 +297,7 @@ export function processOwnMarketUpdate(
 ): "ignored" | "changed" | "recover" {
   const result = applyOwnOrderUpdate(update, state);
   if (!result) return "ignored";
+  if (update.type === "trade") recordBalanceFill(STATE.balanceTracking, update.data.id);
   const { order: tracked } = result;
   let changed = result.changed;
   const cursor = state.inventorySeq;

@@ -1,6 +1,40 @@
-import type { PendingOrder } from "../utils/types.js";
+import type { BalanceSnapshot, PendingOrder } from "../utils/types.js";
 import type { TrackedOrderIntent } from "./orderIntent.js";
 import type { EpochOrderState, RuntimeState } from "./state.js";
+
+export type BalanceTracking = {
+  snapshot: { txId: bigint; balance: bigint } | null;
+  // Trade events do not expose the fee-adjusted balance change.
+  // A snapshot covering the highest outstanding fill also covers all earlier fills.
+  requiredTxId: bigint;
+  snapshotUsable: boolean;
+};
+
+export function recordBalanceFill(tracking: BalanceTracking, txId: bigint | undefined): void {
+  if (txId == null) {
+    tracking.snapshotUsable = false;
+    return;
+  }
+  if (txId > tracking.requiredTxId && txId > (tracking.snapshot?.txId ?? 0n)) {
+    tracking.requiredTxId = txId;
+  }
+}
+
+export function acceptBalanceSnapshot(tracking: BalanceTracking, balance: BalanceSnapshot): void {
+  if (balance.txId == null) {
+    tracking.snapshotUsable = false;
+    return;
+  }
+  if (tracking.snapshot && balance.txId < tracking.snapshot.txId) return;
+  tracking.snapshot = { txId: balance.txId, balance: balance.balance };
+  tracking.snapshotUsable = true;
+  if (balance.txId >= tracking.requiredTxId) tracking.requiredTxId = 0n;
+}
+
+export function projectedBalance(tracking: BalanceTracking): bigint | null {
+  if (!tracking.snapshotUsable || tracking.requiredTxId > 0n) return null;
+  return tracking.snapshot?.balance ?? null;
+}
 
 const SCALE = 1_000_000n;
 
