@@ -579,7 +579,7 @@ function buildConfig() {
     LADDER_PRICE_MODEL: envNum("LADDER_PRICE_MODEL", 1),
     QUOTE_REPRICE_TICKS: envNum("QUOTE_REPRICE_TICKS", 10),
     QUOTE_RESIZE_UNITS: envNum("QUOTE_RESIZE_UNITS", 11),
-    QUOTE_SHARP_MOVE_TICKS: envNum("QUOTE_SHARP_MOVE_TICKS", 0),
+    QUOTE_SHARP_MOVE_TICKS: envNum("QUOTE_SHARP_MOVE_TICKS", 30),
     QUOTE_RESUME_QUIET_MS: envNum("QUOTE_RESUME_QUIET_MS", 1_000),
     // Base interval, in milliseconds, between passive quote-maintenance
     // passes.

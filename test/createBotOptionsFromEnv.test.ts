@@ -41,8 +41,8 @@ it.each([
 });
 
 it.each([
-  [undefined, undefined, 0, 1_000],
-  ["30", "1500", 30, 1_500],
+  ["30", undefined, 30, 1_000],
+  ["60", "1500", 60, 1_500],
 ] as const)(
   "forwards sharp move settings (%s, %s)",
   async (ticks, quietMs, expectedTicks, expectedMs) => {
