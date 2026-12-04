@@ -264,6 +264,7 @@ export function validateRiskConfiguration(config = CFG): string[] {
   }
 
   for (const name of [
+    "PRIVATE_REFRESH_MS",
     "QUOTE_LOOP_MS",
     "AGGRESS_MS",
     "BOOK_STALE_MS",
@@ -383,6 +384,7 @@ function buildConfig() {
     // the book is older than this threshold, it is considered stale and the
     // bot pauses quoting until a fresh usable book update arrives.
     BOOK_STALE_MS: envNum("BOOK_STALE_MS", 45000),
+    PRIVATE_REFRESH_MS: envNum("PRIVATE_REFRESH_MS", 15_000),
 
     // ===============Fair Value Parameters===============
     ORACLE_FEED_WS_URL: envStr("ORACLE_FEED_WS_URL", "wss://oracle-api.gammaswap.com/ws/"),

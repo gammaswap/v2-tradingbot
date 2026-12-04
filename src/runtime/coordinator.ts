@@ -38,7 +38,7 @@ import { Logger } from "../utils/logger.js";
 const logger = new Logger("coordinator");
 
 const EPOCH_CHECK_MS = 1_000;
-const PRIVATE_REFRESH_MS = 5_000;
+const SHARP_MOVE_VERIFICATION_RETRY_MS = 5_000;
 
 export type CoordinatorStepContext = {
   wallet: Wallet;
@@ -146,7 +146,7 @@ async function refreshCoordinatorState(context: CoordinatorStepContext): Promise
   const version = localBook.resyncVersion;
   const epoch = STATE.epoch;
   const baseline = await refreshPrivateState(context.wallet);
-  context.nextPrivateRefresh = nowMs() + PRIVATE_REFRESH_MS;
+  context.nextPrivateRefresh = nowMs() + CFG.PRIVATE_REFRESH_MS;
   if (
     baseline != null &&
     privateStream.seqId == null &&
@@ -175,7 +175,7 @@ function verificationDeadline(context: CoordinatorStepContext): number {
 }
 
 function finishPauseVerification(context: CoordinatorStepContext, pause: SharpMovePause): void {
-  pause.nextVerificationAt = nowMs() + PRIVATE_REFRESH_MS;
+  pause.nextVerificationAt = nowMs() + SHARP_MOVE_VERIFICATION_RETRY_MS;
   if (STATE.pending.size > 0) return;
   const intent = INTENTS.getOutstanding().find(
     (intent) => intent.epoch === pause.epoch && intent.kind !== "cancel",
@@ -319,7 +319,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
           STATE.book?.epoch === pause.epoch &&
           quietUntil === pause.quietUntil;
         if (ready) finishPauseVerification(context, pause);
-        else pause.nextVerificationAt = nowMs() + PRIVATE_REFRESH_MS;
+        else pause.nextVerificationAt = nowMs() + SHARP_MOVE_VERIFICATION_RETRY_MS;
       }
     }
   } else if (

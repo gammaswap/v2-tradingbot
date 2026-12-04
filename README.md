@@ -588,6 +588,10 @@ Significant moves can notify before the interval. First updates, stale/recovery
 transitions, and epoch changes notify immediately. Package consumers configure
 these through `fairValue.notifyMinChangeTicks` and `fairValue.notifyIntervalMs`.
 
+`PRIVATE_REFRESH_MS` sets the interval between routine reconciliations of pending
+orders, balance, and position. It defaults to 15000 milliseconds. Package consumers
+can set `privateRefreshMs` per bot.
+
 `QUOTE_REPRICE_TICKS` sets the minimum price move for replacing a resting quote
 or reconsidering target prices during an active batch. The threshold is inclusive
 and must be a positive integer. The default of 10 ticks is one cent. Set it to

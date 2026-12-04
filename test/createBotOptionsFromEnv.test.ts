@@ -23,6 +23,15 @@ afterEach(() => {
 });
 
 it.each([
+  [undefined, 15_000],
+  ["30000", 30_000],
+] as const)("forwards the routine private refresh interval (%s)", async (value, expected) => {
+  vi.stubEnv("PRIVATE_REFRESH_MS", value);
+  const { createBotOptionsFromEnvironment } = await import("../src/app/createBotOptionsFromEnv.js");
+  expect(createBotOptionsFromEnvironment().privateRefreshMs).toBe(expected);
+});
+
+it.each([
   [undefined, 10],
   ["20", 20],
 ] as const)("forwards quote repricing ticks from the environment (%s)", async (value, expected) => {

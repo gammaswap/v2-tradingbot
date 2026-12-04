@@ -111,7 +111,7 @@ function context() {
     },
     nextEpochCheck: 2_000_000_000_000,
     epochRefreshRequested: false,
-    nextPrivateRefresh: Date.now() + 5_000,
+    nextPrivateRefresh: Date.now() + RUNTIME_CFG.PRIVATE_REFRESH_MS,
     balanceRefreshPending: false,
     nextQuote: 0,
     nextAggression: 2_000_000_000_000,
@@ -336,12 +336,12 @@ describe("coordinator step", () => {
       await new Promise((resolve) => setTimeout(resolve, 250));
     });
     const step = runCoordinatorStep(ctx);
-    await vi.advanceTimersByTimeAsync(4_999);
+    await vi.advanceTimersByTimeAsync(RUNTIME_CFG.PRIVATE_REFRESH_MS - 1);
     expect(refreshPrivateState).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(251);
     await step;
     expect(refreshPrivateState).toHaveBeenCalledOnce();
-    expect(ctx.nextPrivateRefresh).toBe(Date.now() + 5_000);
+    expect(ctx.nextPrivateRefresh).toBe(Date.now() + RUNTIME_CFG.PRIVATE_REFRESH_MS);
     expect(runQuoteMaintenance).not.toHaveBeenCalled();
   });
 
@@ -389,7 +389,7 @@ describe("coordinator step", () => {
     expect(refreshAccountBalance).not.toHaveBeenCalled();
     expect(refreshPrivateState).toHaveBeenCalledOnce();
     expect(runQuoteMaintenance).toHaveBeenCalledOnce();
-    expect(ctx.nextPrivateRefresh).toBe(Date.now() + 5_000);
+    expect(ctx.nextPrivateRefresh).toBe(Date.now() + RUNTIME_CFG.PRIVATE_REFRESH_MS);
   });
 
   it.each([

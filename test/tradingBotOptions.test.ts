@@ -61,6 +61,7 @@ describe("TradingBot options", () => {
     [{ quote: { resizeUnits: 1.5 } }, "QUOTE_RESIZE_UNITS"],
     [{ quote: { repriceTicks: 0 } }, "QUOTE_REPRICE_TICKS"],
     [{ quote: { repriceTicks: 1.5 } }, "QUOTE_REPRICE_TICKS"],
+    [{ privateRefreshMs: 0 }, "PRIVATE_REFRESH_MS"],
     [{ quote: { quoteLoopMs: 0 } }, "QUOTE_LOOP_MS"],
     [{ fairValue: { volatility: -0.1 } }, "FAIR_VALUE_VOL"],
     [{ risk: { inventoryMaxAbs: NaN } }, "INV_MAX_ABS"],
@@ -91,6 +92,7 @@ describe("TradingBot options", () => {
       },
       orderbookWsUrl: "wss://example.com/orderbook",
       bookStaleMs: 11_111,
+      privateRefreshMs: 30_000,
       hardMinPrice: 2_000,
       hardMaxPrice: 998_000,
       dustBalance: 654_321n,
@@ -158,6 +160,7 @@ describe("TradingBot options", () => {
     expect((bot as any).context.config.FAIR_VALUE_VOL).toBe(0.9);
     expect((bot as any).context.config.FAIR_VALUE_WEIGHT).toBe(0.8);
     expect((bot as any).context.config.FAIR_VALUE_PAYS_ABOVE_STRIKE).toBe(false);
+    expect((bot as any).context.config.PRIVATE_REFRESH_MS).toBe(30_000);
     expect((bot as any).context.config.QUOTE_LOOP_MS).toBe(5_000);
     expect((bot as any).context.config.QUOTE_JITTER_MS).toBe(250);
     expect((bot as any).context.config.ORDER_FAILURE_COOLDOWN_MS).toBe(15_000);

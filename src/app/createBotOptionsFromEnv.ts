@@ -41,6 +41,7 @@ export function createBotOptionsFromEnvironment(): TradingBotOptions {
     },
     orderbookWsUrl: CFG.ORDERBOOK_WS_URL,
     bookStaleMs: CFG.BOOK_STALE_MS,
+    privateRefreshMs: CFG.PRIVATE_REFRESH_MS,
     hardMinPrice: CFG.HARD_MIN_PRICE,
     hardMaxPrice: CFG.HARD_MAX_PRICE,
     dustBalance: CFG.DUST_BALANCE,
