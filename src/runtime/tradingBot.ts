@@ -1,4 +1,4 @@
-import { acceptBalanceSnapshot } from "./accountBalance.js";
+import { applyBalanceSnapshot } from "./accountBalance.js";
 import { Wallet, ZeroAddress, isAddress } from "ethers";
 import {
   DEFAULT_CFG,
@@ -17,7 +17,6 @@ import { SharpMoveProtection } from "./sharpMove.js";
 import { startOracleFeed, type OracleFeed } from "./oracle.js";
 import { startOrderBookFeed, type OrderBookFeed } from "./orderbook.js";
 import { runRuntimeCoordinator } from "./coordinator.js";
-import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
 import { clamp, isBigIntString, sleep } from "../utils/utils.js";
 import { Logger, type LogLevel } from "../utils/logger.js";
 import {
@@ -392,12 +391,7 @@ export class TradingBot {
     if (!applyPositionSnapshot(position)) {
       throw new Error("Unable to initialize inventory from the position snapshot");
     }
-    acceptBalanceSnapshot(STATE.balanceTracking, balance);
-    STATE.accountBalance = protocolValueToSafeNumber(balance.balance, "account balance");
-    STATE.baseBal = protocolValueToSafeNumber(
-      balance.balance - balance.pending,
-      "available base balance",
-    );
+    applyBalanceSnapshot(STATE, balance);
 
     const queue = new RuntimeEventQueue();
     // This call is unconditional so the bot always owns an OracleFeed

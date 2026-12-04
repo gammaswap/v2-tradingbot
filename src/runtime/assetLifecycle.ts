@@ -65,6 +65,7 @@ export async function reconcileAssetEpoch(
   if (!resolved) deps.retainUnresolvedEpoch();
   state.sharpMovePause = null;
   state.makerQuoteReference = null;
+  state.balanceTracking.verified = false;
   state.epoch = currentAsset.epoch;
   state.asset = currentAsset;
   deps.refreshFairValue();

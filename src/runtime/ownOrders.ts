@@ -35,6 +35,8 @@ export type OwnOrderUpdateResult = {
 /** Resolution guarantees no resting orders; it does not establish how an unknown placement ended. */
 export function resolveOwnOrderEpoch(state: EpochOrderState = STATE): void {
   const epoch = state.epoch;
+  STATE.balanceTracking.orderRevision++;
+  STATE.balanceTracking.verified = false;
   state.resolvedEpoch = epoch;
   state.pending.clear();
   state.pendingBuys.clear();
@@ -97,6 +99,7 @@ export function registerOwnOrder(order: PendingOrder): TrackedOwnOrder | null {
     seqId: null,
     submissionPending: true,
   };
+  STATE.balanceTracking.orderRevision++;
   tracking.orders.set(order.id, tracked);
   return tracked;
 }
@@ -122,7 +125,10 @@ export function finishOwnOrderSubmission(orderId: string, rejected = false): voi
   const tracked = tracking.orders.get(orderId);
   if (!tracked) return;
   tracked.submissionPending = false;
-  if (rejected && tracked.status === "submitted") tracking.orders.delete(orderId);
+  if (rejected && tracked.status === "submitted") {
+    tracking.orders.delete(orderId);
+    STATE.balanceTracking.orderRevision++;
+  }
 }
 
 export function finishIntentSubmission(intent: TrackedOrderIntent): void {
@@ -166,6 +172,7 @@ export function applyOwnOrderUpdate(
     if (tracked.status === "submitted") {
       // The event proves acceptance, and the newer order view already shows it absent.
       tracked.order = { ...tracked.order, size: 0 };
+      STATE.balanceTracking.orderRevision++;
       tracked.status = "closed";
       tracked.seqId = tracking.seqId;
       return { ...result, changed: true };
@@ -197,6 +204,7 @@ export function applyOwnOrderUpdate(
   }
 
   tracked.seqId = update.seqId;
+  STATE.balanceTracking.orderRevision++;
   tracking.seqId = update.seqId;
   publishPendingOrder(tracked, state);
   return { ...result, changed: true };
@@ -215,6 +223,7 @@ export function reconcileOwnOrderSnapshot(
   const tracking = currentTracking(state);
   if (tracking.seqId != null && snapshot.seqId < tracking.seqId) return false;
 
+  STATE.balanceTracking.orderRevision++;
   const present = new Set<string>();
   state.pending.clear();
   state.pendingBuys.clear();

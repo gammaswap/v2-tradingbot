@@ -73,10 +73,12 @@ function applySettlingUpdate(
   }
   if (previous.streamSeq == null || update.seqId <= previous.streamSeq) return;
   if (update.seqId !== previous.streamSeq + 1n) {
+    STATE.balanceTracking.verified = false;
     previous.streamSeq = null;
     return;
   }
   previous.streamSeq = publishOwnUpdate(update, trading, previous.state) ? update.seqId : null;
+  if (previous.streamSeq == null) STATE.balanceTracking.verified = false;
 }
 
 /** Bridge independently tagged HTTP snapshots to the live stream before enabling placements. */
@@ -191,6 +193,7 @@ export async function runMarketDataLoop(
   let lastUpdate: WebSocketMarketUpdate | null = null;
 
   const invalidate = (reason: string, notify: boolean) => {
+    STATE.balanceTracking.verified = false;
     context.privateStream.seqId = null;
     context.privateStream.buffered = [];
     book.buffered = [];

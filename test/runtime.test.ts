@@ -797,6 +797,63 @@ describe("active quote batches", () => {
     apiCancelReplaceOrder.mockResolvedValue(replaced);
   });
 
+  it("verifies a stable reservation, skips a racing cancellation, and requires a clean check after a mismatch", async () => {
+    const { applyOwnOrderUpdate } = await import("../src/runtime/ownOrders.js");
+    await runWithBotContext(botContext, async () => {
+      const state = botContext.state;
+      addPendingBuy("old", 400_000);
+      const snapshot = {
+        assetId: 123n,
+        epoch: 4n,
+        seqId: 1n,
+        buys: [...state.pending.values()],
+        sells: [],
+      };
+      const balance = { balance: 10_000_000n, pending: 2_000_000n, txId: 8n };
+      apiGetPending.mockResolvedValue(snapshot);
+      apiGetBalance.mockResolvedValue(balance);
+      apiGetPosition.mockResolvedValue({
+        assetId: 123n,
+        epoch: 4n,
+        bookSeqId: 1n,
+        txId: 8n,
+        size: 0n,
+        side: false,
+      });
+      const refresh = () => refreshPrivateState(wallet, liveStream());
+      await refresh();
+      expect(state.balanceTracking.verified).toBe(true);
+
+      const delayed = deferred<typeof balance>();
+      apiGetBalance.mockReturnValueOnce(delayed.promise);
+      const duringCancel = refresh();
+      applyOwnOrderUpdate({
+        type: "cancel",
+        assetId: 123n,
+        epoch: 4n,
+        seqId: 2n,
+        data: { assetId: 123n, epoch: 4n, cancelId: "old", orderId: "cancel", arrivalTime: 2n },
+      });
+      delayed.resolve(balance);
+      await duringCancel;
+      expect(state.balanceTracking.verified).toBe(false);
+      expect(state.pending.size).toBe(0);
+
+      apiGetPending.mockResolvedValue({ ...snapshot, seqId: 2n, buys: [] });
+      await refresh();
+      expect(state.balanceTracking.verified).toBe(false);
+      apiGetBalance.mockResolvedValue({ ...balance, pending: 0n });
+      await refresh();
+      expect(state.balanceTracking.verified).toBe(true);
+
+      apiGetBalance.mockResolvedValue({ balance: 1n, pending: 0n, txId: 7n });
+      await refresh();
+      expect(state.balanceTracking.verified).toBe(false);
+      expect(state.accountBalance).toBe(10_000_000);
+      expect(state.baseBal).toBe(10_000_000);
+    });
+  });
+
   it.each(["place", "cancel-replace"] as const)(
     "settles every concurrent %s submission before requesting a reprice",
     async (kind) => {

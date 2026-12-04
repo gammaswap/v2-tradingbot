@@ -1,4 +1,4 @@
-import { acceptBalanceSnapshot } from "./accountBalance.js";
+import { applyBalanceSnapshot, confirmedReservations, projectedBalance } from "./accountBalance.js";
 import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE } from "./context.js";
 import {
   apiCancelOrder,
@@ -42,12 +42,7 @@ import {
 } from "./strategy.js";
 import { Wallet, ZeroHash } from "ethers";
 import { markFairValueStale, refreshFairValueFromCachedOracle } from "./fairValue.js";
-import type {
-  ApiBalancesResponse,
-  PendingOrder,
-  AssetEpochCheckResult,
-  BookSnapshot,
-} from "../utils/types.js";
+import type { PendingOrder, AssetEpochCheckResult, BookSnapshot } from "../utils/types.js";
 import { TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { makeQuoteSlot, planOrders } from "./orderPlanner.js";
 import { canTradeCurrentAsset, isCurrentEpochExpired, isEpochResolved } from "./tradingGuards.js";
@@ -70,7 +65,6 @@ import {
   handlePlaceOrderResponse,
 } from "./intentResponses.js";
 import { RUNTIME_QUOTE_COOLDOWNS as QUOTE_COOLDOWNS } from "./context.js";
-import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
 import { PROTOCOL_TICK_SIZE } from "../utils/protocolPrice.js";
 import { Logger } from "../utils/logger.js";
 
@@ -294,29 +288,19 @@ export async function runAssetEpochCheck(
   return result;
 }
 
-function applyBalanceSnapshot(balance: ApiBalancesResponse): void {
-  const accountBalance = protocolValueToSafeNumber(balance.balance, "account balance");
-  const availableBalance = protocolValueToSafeNumber(
-    balance.balance - balance.pending,
-    "available base balance",
-  );
-
-  acceptBalanceSnapshot(STATE.balanceTracking, balance);
-  STATE.accountBalance = accountBalance;
-  STATE.baseBal = availableBalance;
-}
-
 export async function refreshAccountBalance(): Promise<boolean> {
   try {
-    applyBalanceSnapshot(await apiGetBalance());
-    return true;
+    return applyBalanceSnapshot(STATE, await apiGetBalance());
   } catch (error: unknown) {
     logger.warn("account balance refresh failed:", errorMessage(error));
     return false;
   }
 }
 
-export async function refreshPrivateState(wallet: Wallet): Promise<bigint | null> {
+export async function refreshPrivateState(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<bigint | null> {
   const epoch = STATE.epoch;
   logger.info(
     "=============refreshPrivateState:start",
@@ -325,9 +309,16 @@ export async function refreshPrivateState(wallet: Wallet): Promise<bigint | null
   );
 
   try {
-    const acknowledged = ORDER_INTENTS.getOutstanding().filter(
-      (intent) => intent.status === "accepted",
-    );
+    const tracking = STATE.balanceTracking;
+    tracking.verified = false;
+    const revision = tracking.orderRevision;
+    const ready = () =>
+      stream != null &&
+      streamReady(stream) &&
+      Array.from(STATE.settlingEpochs.values()).every((epoch) => epoch.streamSeq != null);
+    const outstanding = ORDER_INTENTS.getOutstanding();
+    const comparable = ready() && outstanding.length === 0;
+    const acknowledged = outstanding.filter((intent) => intent.status === "accepted");
     const [pendingResp, balance, position] = await Promise.all([
       apiGetPending(wallet.address, epoch),
       apiGetBalance(),
@@ -342,8 +333,25 @@ export async function refreshPrivateState(wallet: Wallet): Promise<bigint | null
     )
       return null;
 
+    const stable = comparable && ready() && revision === tracking.orderRevision;
+    const pending = stable ? confirmedReservations(STATE) : null;
+    const expected =
+      tracking.snapshot && balance.txId != null && balance.txId >= tracking.snapshot.txId
+        ? projectedBalance(tracking)
+        : null;
+    const pendingMismatch = pending != null && pending !== balance.pending;
+    const totalMismatch = expected != null && expected !== balance.balance;
+    if (pendingMismatch || totalMismatch) {
+      logger.warn("balance reconciliation difference", {
+        txId: balance.txId?.toString(),
+        expectedBalance: expected?.toString(),
+        exchangeBalance: balance.balance.toString(),
+        expectedPending: pending?.toString(),
+        exchangePending: balance.pending.toString(),
+      });
+    }
     const ordersApplied = reconcileOwnOrderSnapshot(pendingResp, acknowledged);
-    applyBalanceSnapshot(balance);
+    const balanceApplied = applyBalanceSnapshot(STATE, balance);
     if (position.bookSeqId == null && !isEpochResolved(STATE, epoch)) return null;
     const positionApplied = applyPositionSnapshot(position);
     logger.info("trading state refreshed:", {
@@ -352,6 +360,16 @@ export async function refreshPrivateState(wallet: Wallet): Promise<bigint | null
       invBase: STATE.invBase,
     });
     if (!ordersApplied || !positionApplied || position.bookSeqId == null) return null;
+    tracking.verified =
+      stable &&
+      balanceApplied &&
+      balance.txId != null &&
+      position.txId != null &&
+      balance.txId >= position.txId &&
+      !pendingMismatch &&
+      !totalMismatch &&
+      projectedBalance(tracking) != null &&
+      confirmedReservations(STATE) === balance.pending;
     return pendingResp.seqId < position.bookSeqId ? pendingResp.seqId : position.bookSeqId;
   } catch (e: unknown) {
     logger.warn("private state refresh error:", errorMessage(e));
@@ -1073,11 +1091,7 @@ export async function runAggression(wallet: Wallet) {
     });
 
     const balance = await apiGetBalance();
-    acceptBalanceSnapshot(STATE.balanceTracking, balance);
-    STATE.baseBal = protocolValueToSafeNumber(
-      balance.balance - balance.pending,
-      "available base balance",
-    );
+    applyBalanceSnapshot(STATE, balance);
   } catch (e: unknown) {
     if (!handleOrderExpiryError(intent, e)) ORDER_INTENTS.markUnknown(intent);
     logger.warn("aggression error:", errorMessage(e));

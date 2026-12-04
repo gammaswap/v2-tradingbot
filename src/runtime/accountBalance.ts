@@ -1,3 +1,4 @@
+import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
 import type { BalanceSnapshot, PendingOrder } from "../utils/types.js";
 import type { TrackedOrderIntent } from "./orderIntent.js";
 import type { EpochOrderState, RuntimeState } from "./state.js";
@@ -8,20 +9,25 @@ export type BalanceTracking = {
   // A snapshot covering the highest outstanding fill also covers all earlier fills.
   requiredTxId: bigint;
   snapshotUsable: boolean;
+  verified: boolean;
+  orderRevision: number;
 };
 
 export function recordBalanceFill(tracking: BalanceTracking, txId: bigint | undefined): void {
   if (txId == null) {
+    tracking.verified = false;
     tracking.snapshotUsable = false;
     return;
   }
   if (txId > tracking.requiredTxId && txId > (tracking.snapshot?.txId ?? 0n)) {
+    tracking.verified = false;
     tracking.requiredTxId = txId;
   }
 }
 
 export function acceptBalanceSnapshot(tracking: BalanceTracking, balance: BalanceSnapshot): void {
   if (balance.txId == null) {
+    tracking.verified = false;
     tracking.snapshotUsable = false;
     return;
   }
@@ -34,6 +40,20 @@ export function acceptBalanceSnapshot(tracking: BalanceTracking, balance: Balanc
 export function projectedBalance(tracking: BalanceTracking): bigint | null {
   if (!tracking.snapshotUsable || tracking.requiredTxId > 0n) return null;
   return tracking.snapshot?.balance ?? null;
+}
+
+export function applyBalanceSnapshot(state: RuntimeState, balance: BalanceSnapshot): boolean {
+  const previous = state.balanceTracking.snapshot;
+  if (balance.txId != null && previous && balance.txId < previous.txId) return false;
+  const total = protocolValueToSafeNumber(balance.balance, "account balance");
+  const available = protocolValueToSafeNumber(
+    balance.balance - balance.pending,
+    "available base balance",
+  );
+  acceptBalanceSnapshot(state.balanceTracking, balance);
+  state.accountBalance = total;
+  state.baseBal = available;
+  return true;
 }
 
 const SCALE = 1_000_000n;
@@ -51,15 +71,20 @@ function restingMargin(state: EpochOrderState): bigint {
   return total;
 }
 
-export function orderReservations(
-  state: RuntimeState,
-  intents: readonly TrackedOrderIntent[],
-): { confirmed: bigint; submitted: bigint } {
+export function confirmedReservations(state: RuntimeState): bigint {
   let confirmed = restingMargin(state);
   for (const settling of state.settlingEpochs.values()) {
     confirmed += restingMargin(settling.state);
   }
 
+  return confirmed;
+}
+
+export function orderReservations(
+  state: RuntimeState,
+  intents: readonly TrackedOrderIntent[],
+): { confirmed: bigint; submitted: bigint } {
+  const confirmed = confirmedReservations(state);
   let submitted = 0n;
   for (const intent of intents) {
     if (intent.kind === "cancel" || !intent.expectedOrderHash) continue;

@@ -145,7 +145,7 @@ async function refreshCoordinatorState(context: CoordinatorStepContext): Promise
   const { localBook, privateStream } = context;
   const version = localBook.resyncVersion;
   const epoch = STATE.epoch;
-  const baseline = await refreshPrivateState(context.wallet);
+  const baseline = await refreshPrivateState(context.wallet, privateStream);
   context.nextPrivateRefresh = nowMs() + CFG.PRIVATE_REFRESH_MS;
   if (
     baseline != null &&
