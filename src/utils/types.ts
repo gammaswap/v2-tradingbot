@@ -19,6 +19,7 @@ export type BookSnapshot = {
 export type BalanceSnapshot = {
   account: string;
   ts: number;
+  txId?: bigint;
   balance: bigint;
   pending: bigint;
 };
@@ -74,6 +75,7 @@ export type PositionSnapshot = {
   assetId: bigint;
   epoch: bigint;
   ts: number;
+  txId?: bigint;
   bookSeqId?: bigint;
   size: bigint;
   margin: bigint;

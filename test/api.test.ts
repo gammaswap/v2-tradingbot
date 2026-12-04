@@ -5,6 +5,7 @@ import { CFG } from "../src/config/config.js";
 import { createBotContext, runWithBotContext } from "../src/runtime/context.js";
 import {
   apiCancelReplaceOrder,
+  apiGetBalance,
   apiGetPending,
   apiGetPosition,
   apiSendOrder,
@@ -112,7 +113,7 @@ describe("SDK snapshot metadata", () => {
   }
 
   it.each([undefined, "0", "9007199254740993"])(
-    "preserves the position boundary %s through SDK and bot normalization",
+    "preserves position sequence and transaction IDs %s through SDK and bot normalization",
     async (bookSeqId) => {
       const bot = context();
       vi.stubGlobal(
@@ -125,6 +126,7 @@ describe("SDK snapshot metadata", () => {
               epoch: "7",
               ts: "1",
               ...(bookSeqId == null ? {} : { bookSeqId }),
+              ...(bookSeqId == null ? {} : { txId: bookSeqId }),
               size: "1000000",
               balance: "400000",
               margin: "400000",
@@ -142,6 +144,33 @@ describe("SDK snapshot metadata", () => {
       const result = await runWithBotContext(bot, () => apiGetPosition(7n));
 
       expect(result.bookSeqId).toBe(bookSeqId == null ? undefined : BigInt(bookSeqId));
+      expect(result.txId).toBe(bookSeqId == null ? undefined : BigInt(bookSeqId));
+    },
+  );
+
+  it.each([undefined, "0", "9007199254740993"])(
+    "preserves balance transaction ID %s through SDK and bot normalization",
+    async (txId) => {
+      const bot = context();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              account: bot.state.account,
+              ts: "1",
+              ...(txId == null ? {} : { txId }),
+              balance: "1000000",
+              pending: "400000",
+            }),
+            { status: 200 },
+          ),
+        ),
+      );
+
+      const result = await runWithBotContext(bot, () => apiGetBalance());
+
+      expect(result.txId).toBe(txId == null ? undefined : BigInt(txId));
     },
   );
 

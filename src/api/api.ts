@@ -229,6 +229,7 @@ function normalizeBalance(data: any): ApiBalancesResponse {
   return {
     account: String(data.account ?? STATE.account),
     ts: parseNumberField(data.ts ?? Date.now(), "balance.ts"),
+    txId: data.txId == null ? undefined : parseBigIntField(data.txId, "balance.txId"),
     balance: parseBigIntField(data.balance, "balance.balance"),
     pending: parseBigIntField(data.pending, "balance.pending"),
   };
@@ -240,6 +241,7 @@ function normalizePosition(data: any, epoch: number): ApiPositionResponse {
     assetId: parseBigIntField(data.assetId ?? CFG.ASSET_ID, "position.assetId"),
     epoch: parseBigIntField(data.epoch ?? epoch, "position.epoch"),
     ts: parseNumberField(data.ts ?? Date.now(), "position.ts"),
+    txId: data.txId == null ? undefined : parseBigIntField(data.txId, "position.txId"),
     bookSeqId:
       data.bookSeqId == null ? undefined : parseBigIntField(data.bookSeqId, "position.bookSeqId"),
     size: parseBigIntField(data.size, "position.size"),

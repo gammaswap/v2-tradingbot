@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@gammaswap/v2-exchange-sdk':
-        specifier: ^0.3.1
-        version: 0.3.1(ethers@6.17.0)
+        specifier: ^0.3.2
+        version: 0.3.2(ethers@6.17.0)
       data-structure-typed:
         specifier: ^2.6.4
         version: 2.6.4
@@ -263,8 +263,8 @@ packages:
     resolution: {integrity: sha512-IkO+/KEUvwbVpiURZg+P7zF74z5Jxe0UgJxVni+RtoHQ6IZieXaO02kmadomap/q+l6bc/jdPGGqTjhuZnuz1Q==}
     engines: {node: ^20.19.0 || ^22.13.0 || >=24}
 
-  '@gammaswap/v2-exchange-sdk@0.3.1':
-    resolution: {integrity: sha512-2mlJA7/XZ2utd2N6uZDm0k2yrkpCLrLziOqf+woMIky0grSysed6lqBC84ei3dvp0wB2pOm0HEdYA0n62z00rw==, tarball: https://npm.pkg.github.com/download/@gammaswap/v2-exchange-sdk/0.3.1/3bc7faccb4937c3a2921b8c83598efacdcf991d0}
+  '@gammaswap/v2-exchange-sdk@0.3.2':
+    resolution: {integrity: sha512-2hTG1Fb6hFzlVOjEmMeTfGITtup5a0HPSR2kfIfPdYM6LSGwbD5ytoIUbA6d/p6HMwYILJG0dB7nGpJnKfmKiw==, tarball: https://npm.pkg.github.com/download/@gammaswap/v2-exchange-sdk/0.3.2/1931ed171849ee1c7608398876a48290420d1ec6}
     engines: {node: '>=20'}
     peerDependencies:
       ethers: ^6.17.0
@@ -1349,7 +1349,7 @@ snapshots:
       '@eslint/core': 1.2.1
       levn: 0.4.1
 
-  '@gammaswap/v2-exchange-sdk@0.3.1(ethers@6.17.0)':
+  '@gammaswap/v2-exchange-sdk@0.3.2(ethers@6.17.0)':
     dependencies:
       ethers: 6.17.0
       ws: 8.21.3
