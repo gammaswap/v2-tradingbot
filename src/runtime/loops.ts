@@ -56,7 +56,7 @@ import {
   reconcileOwnOrderSnapshot,
   resolveOwnOrderEpoch,
 } from "./ownOrders.js";
-import type { PrivateStream } from "./marketData.js";
+import { newerEpochObserved, type PrivateStream } from "./marketData.js";
 import type { TrackedOrderIntent } from "./orderIntent.js";
 import { applyPositionSnapshot } from "./inventory.js";
 import { retainUnresolvedEpoch, type SettlingEpoch } from "./state.js";
@@ -448,7 +448,7 @@ async function submitQuoteGroup<T>(
 }
 
 function streamReady(stream?: PrivateStream): boolean {
-  return !stream || (!stream.disconnected && stream.seqId != null);
+  return !stream || (!stream.disconnected && stream.seqId != null && !newerEpochObserved(stream));
 }
 
 export async function runQuoteMaintenance(

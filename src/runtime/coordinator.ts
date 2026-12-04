@@ -9,6 +9,7 @@ import {
 import {
   cancelQuotesForExpiredEpoch,
   cancelQuotesWhileStale,
+  reconcileSettlingEpochs,
   refreshAccountBalance,
   refreshPrivateState,
   runAggression,
@@ -17,6 +18,7 @@ import {
 } from "./loops.js";
 import { RuntimeEventQueue, type RuntimeEvent } from "./events.js";
 import {
+  newerEpochObserved,
   recoverPrivateStream,
   resyncBook,
   runMarketDataLoop,
@@ -45,6 +47,7 @@ export type CoordinatorStepContext = {
   privateStream: PrivateStream;
   requestSweep?: () => void;
   nextEpochCheck: number;
+  epochRefreshRequested: boolean;
   nextPrivateRefresh: number;
   balanceRefreshPending: boolean;
   nextQuote: number;
@@ -84,6 +87,7 @@ async function runCoordinatorLoop(
     localBook: createLocalOrderBookState(BigInt(CFG.ASSET_ID)),
     privateStream: { seqId: null, buffered: [], disconnected: false, requiredSnapshotSeq: 0n },
     nextEpochCheck: 0,
+    epochRefreshRequested: true,
     nextPrivateRefresh: 0,
     balanceRefreshPending: false,
     nextQuote: 0,
@@ -208,6 +212,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
 
   const events = queue.drain();
   const actions = processEvents(localBook, events);
+  context.epochRefreshRequested ||= actions.epochRefreshRequested;
   if (actions.resolved) context.nextEpochCheck = 0;
 
   // Checked every step rather than on the quote interval so quotes come off
@@ -228,35 +233,44 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   const epochCheckTime = nowMs();
   let epochNeedsRefresh = false;
   if (epochCheckTime >= context.nextEpochCheck) {
-    const epochBefore = STATE.epoch;
-    try {
-      const epochStatus = await runAssetEpochCheck(wallet, context.privateStream);
-      context.assetReady = true;
-      const newlyResolved =
-        !localBook.closed &&
-        localBook.epoch === STATE.epoch &&
-        (STATE.resolvedEpoch === STATE.epoch ||
-          (STATE.asset?.epoch === STATE.epoch && STATE.asset.isResolved));
-      if (newlyResolved) {
-        STATE.resolvedEpoch = STATE.epoch;
-        closeOrderBook(localBook);
+    if (
+      context.epochRefreshRequested ||
+      !context.assetReady ||
+      !canTradeCurrentAsset(STATE, epochCheckTime) ||
+      newerEpochObserved(context.privateStream)
+    ) {
+      context.epochRefreshRequested = false;
+      const epochBefore = STATE.epoch;
+      try {
+        const epochStatus = await runAssetEpochCheck(wallet, context.privateStream);
+        context.assetReady = true;
+        const newlyResolved =
+          !localBook.closed &&
+          localBook.epoch === STATE.epoch &&
+          (STATE.resolvedEpoch === STATE.epoch ||
+            (STATE.asset?.epoch === STATE.epoch && STATE.asset.isResolved));
+        if (newlyResolved) {
+          STATE.resolvedEpoch = STATE.epoch;
+          closeOrderBook(localBook);
+        }
+        if (epochStatus.changed || STATE.epoch !== epochBefore || newlyResolved) {
+          context.privateStream.seqId = null;
+          if (localBook.epoch !== STATE.epoch) context.privateStream.requiredSnapshotSeq = 0n;
+          context.privateStream.buffered = context.privateStream.buffered.filter(
+            (update) => update.epoch === STATE.epoch,
+          );
+          context.bookReady = false;
+          bookReady = await resyncBook(localBook, context.signal);
+          epochNeedsRefresh = true;
+        }
+      } catch (error: unknown) {
+        context.assetReady = false;
+        logger.warn("asset state refresh failed; trading is paused:", errorMessage(error));
       }
-      if (epochStatus.changed || STATE.epoch !== epochBefore || newlyResolved) {
-        context.privateStream.seqId = null;
-        if (localBook.epoch !== STATE.epoch) context.privateStream.requiredSnapshotSeq = 0n;
-        context.privateStream.buffered = context.privateStream.buffered.filter(
-          (update) => update.epoch === STATE.epoch,
-        );
-        context.bookReady = false;
-        bookReady = await resyncBook(localBook, context.signal);
-        epochNeedsRefresh = true;
-      }
-    } catch (error: unknown) {
-      context.assetReady = false;
-      bookReady = false;
-      logger.warn("asset state refresh failed; trading is paused:", errorMessage(error));
+    } else if (STATE.settlingEpochs.size > 0) {
+      await reconcileSettlingEpochs(wallet);
     }
-    context.nextEpochCheck = epochCheckTime + EPOCH_CHECK_MS;
+    context.nextEpochCheck = nowMs() + EPOCH_CHECK_MS;
   }
 
   // Own fills update inventory over the stream. Available collateral still comes from HTTP.
@@ -326,6 +340,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   context.bookReady =
     bookReady && !localBook.needsResync && !localBook.closed && STATE.book?.epoch === STATE.epoch;
   const tradingEnabled =
+    !newerEpochObserved(context.privateStream) &&
     (CFG.IS_TAKER || STATE.sharpMovePause?.epoch !== STATE.epoch) &&
     !context.balanceRefreshPending &&
     !context.signal?.aborted &&
@@ -372,6 +387,7 @@ function processEvents(
   settlementRefreshDue: boolean;
   oracleChanged: boolean;
   resolved: boolean;
+  epochRefreshRequested: boolean;
 } {
   let needsResync = book.needsResync;
   let quoteUpdateDue = false;
@@ -379,12 +395,17 @@ function processEvents(
   let settlementRefreshDue = false;
   let oracleChanged = false;
   let resolved = false;
+  let epochRefreshRequested = false;
 
   for (const event of events) {
     if (event.type === "market-resync") {
       needsResync = true;
+      epochRefreshRequested = true;
+    } else if (event.type === "newer-epoch-observed" && event.epoch > STATE.epoch) {
+      epochRefreshRequested = true;
     } else if (event.type === "market-resolved" && event.epoch === STATE.epoch) {
       needsResync = true;
+      epochRefreshRequested = true;
       resolved = true;
     } else if (event.type === "market-resolved" && STATE.settlingEpochs.has(event.epoch)) {
       resolved = true;
@@ -412,5 +433,6 @@ function processEvents(
     settlementRefreshDue,
     oracleChanged,
     resolved,
+    epochRefreshRequested,
   };
 }

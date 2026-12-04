@@ -20,7 +20,8 @@ vi.mock("../src/api/api.js", () => ({ apiGetBook }));
 const refreshAccountBalance = vi.fn();
 const refreshPrivateState = vi.fn().mockResolvedValue(undefined);
 const runAggression = vi.fn().mockResolvedValue(undefined);
-const runAssetEpochCheck = vi.fn().mockResolvedValue({ changed: false, resolved: false });
+const reconcileSettlingEpochs = vi.fn();
+const runAssetEpochCheck = vi.fn();
 const runQuoteMaintenance = vi.fn().mockResolvedValue(undefined);
 const cancelQuotesWhileStale = vi.fn().mockResolvedValue(undefined);
 const cancelQuotesForExpiredEpoch = vi.fn().mockResolvedValue(undefined);
@@ -31,6 +32,7 @@ vi.mock("../src/runtime/loops.js", () => ({
   refreshPrivateState,
   runAggression,
   runAssetEpochCheck,
+  reconcileSettlingEpochs,
   runQuoteMaintenance,
 }));
 
@@ -68,7 +70,7 @@ beforeEach(() => {
   refreshAccountBalance.mockResolvedValue(true);
   refreshPrivateState.mockClear();
   runAggression.mockClear();
-  runAssetEpochCheck.mockClear();
+  runAssetEpochCheck.mockResolvedValue({ changed: false, resolved: false });
   runQuoteMaintenance.mockClear();
   cancelQuotesWhileStale.mockClear();
   cancelQuotesForExpiredEpoch.mockClear();
@@ -108,6 +110,7 @@ function context() {
       buffered: [] as import("@gammaswap/v2-exchange-sdk").WebSocketMarketUpdate[],
     },
     nextEpochCheck: 2_000_000_000_000,
+    epochRefreshRequested: false,
     nextPrivateRefresh: Date.now() + 5_000,
     balanceRefreshPending: false,
     nextQuote: 0,
@@ -538,6 +541,53 @@ describe("coordinator step", () => {
     }
   });
 
+  it("skips current-asset polling on healthy ticks and coalesces recovery requests", async () => {
+    const ctx = context();
+    ctx.nextEpochCheck = Date.now();
+    ctx.epochRefreshRequested = true;
+    ctx.queue.publish({ type: "oracle-state-changed" });
+    await runCoordinatorStep(ctx);
+    for (let i = 0; i < 3; i++) {
+      const step = runCoordinatorStep(ctx);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await step;
+    }
+    expect(runAssetEpochCheck).toHaveBeenCalledOnce();
+    ctx.queue.publish({ type: "market-resync", reason: "reconnect" });
+    ctx.queue.publish({ type: "market-resync", reason: "gap" });
+    await runCoordinatorStep(ctx);
+    const recovery = runCoordinatorStep(ctx);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await recovery;
+    expect(runAssetEpochCheck).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs settlement alone when an older epoch resolves during healthy trading", async () => {
+    const ctx = context();
+    STATE.settlingEpochs.set(0n, { state: createInitialState(), streamSeq: null });
+    try {
+      ctx.queue.publish({ type: "market-resolved", epoch: 0n });
+      await runCoordinatorStep(ctx);
+      expect(reconcileSettlingEpochs).toHaveBeenCalledOnce();
+      expect(runAssetEpochCheck).not.toHaveBeenCalled();
+    } finally {
+      STATE.settlingEpochs.delete(0n);
+    }
+  });
+
+  it("retries discovery while HTTP lags a higher WebSocket epoch", async () => {
+    const ctx = context();
+    Object.assign(ctx.privateStream, { newestObservedEpoch: 2n });
+    ctx.nextEpochCheck = Date.now();
+    ctx.queue.publish({ type: "newer-epoch-observed", epoch: 2n });
+    await runCoordinatorStep(ctx);
+    const retry = runCoordinatorStep(ctx);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await retry;
+    expect(runAssetEpochCheck).toHaveBeenCalledTimes(2);
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+  });
+
   it("forces an immediate epoch check on a resolution notification", async () => {
     const stepContext = context();
     STATE.resolvedEpoch = 1n;
@@ -554,6 +604,7 @@ describe("coordinator step", () => {
   it("closes and refreshes an epoch when REST reports resolution before WebSocket", async () => {
     const stepContext = context();
     stepContext.nextEpochCheck = 0;
+    stepContext.epochRefreshRequested = true;
     runAssetEpochCheck.mockImplementationOnce(async () => {
       STATE.asset = asset(true);
       return { changed: false, resolved: true };
@@ -782,6 +833,31 @@ describe("market-data snapshot recovery", () => {
       },
     } as any;
   }
+
+  it("announces each newer epoch once without applying its updates to the current book", async () => {
+    const ctx = context();
+    const market = new RuntimeEventQueue();
+    const controller = new AbortController();
+    const task = runMarketDataLoop(ctx, market, ctx.queue, controller.signal);
+    try {
+      for (const epoch of [2n, 2n, 3n, 2n]) {
+        const event = order(11n);
+        event.update.epoch = event.update.data.epoch = epoch;
+        market.publish(event);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.queue.drain()).toEqual([
+        { type: "newer-epoch-observed", epoch: 2n },
+        { type: "newer-epoch-observed", epoch: 3n },
+      ]);
+      expect(ctx.privateStream).toMatchObject({ newestObservedEpoch: 3n, seqId: 10n });
+      expect(STATE.book).toMatchObject({ epoch: 1n, seqId: 10n });
+    } finally {
+      controller.abort();
+      market.wake();
+      await task;
+    }
+  });
 
   it("publishes one price change per drain when the external best moves behind our bid", async () => {
     const ctx = context();

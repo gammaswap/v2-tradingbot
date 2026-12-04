@@ -1144,6 +1144,7 @@ describe("active quote batches", () => {
         assetReady: true,
         nextPrivateRefresh: Infinity,
         nextEpochCheck: Infinity,
+        epochRefreshRequested: false,
         nextQuote: 0,
         nextAggression: Infinity,
         balanceRefreshPending: false,
@@ -1249,6 +1250,23 @@ describe("active quote batches", () => {
         await Promise.all([marketTask, batch, feed.close(), protection.stop()]);
       }
     });
+  });
+
+  it("stops before placements when a newer epoch is observed during replacement", async () => {
+    addPendingBuy("old-buy", 300_000);
+    const response = deferred<typeof replaced>();
+    const started = deferred<void>();
+    apiCancelReplaceOrder.mockImplementationOnce(() => {
+      started.resolve();
+      return response.promise;
+    });
+    const stream = { ...liveStream(), newestObservedEpoch: 4n };
+    const batch = runBatch(stream);
+    await started.promise;
+    stream.newestObservedEpoch = 5n;
+    response.resolve(replaced);
+    expect(await batch).toBe("paused");
+    expect(apiSendOrder).not.toHaveBeenCalled();
   });
 
   it("pauses before placements when pricing becomes unavailable during replacements", async () => {

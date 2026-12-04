@@ -4,6 +4,7 @@ export type RuntimeEvent =
   | { type: "market"; update: WebSocketMarketUpdate }
   | { type: "market-disconnected" }
   | { type: "market-resync"; reason: string }
+  | { type: "newer-epoch-observed"; epoch: bigint }
   | { type: "market-resolved"; epoch: bigint }
   | { type: "book-price-changed"; assetId: bigint; epoch: bigint }
   | { type: "own-order-changed"; epoch: bigint; trade: boolean }

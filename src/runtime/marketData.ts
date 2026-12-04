@@ -26,11 +26,16 @@ type MarketContext = {
 };
 
 export type PrivateStream = {
+  newestObservedEpoch?: bigint;
   disconnected: boolean;
   requiredSnapshotSeq: bigint;
   seqId: bigint | null;
   buffered: WebSocketMarketUpdate[];
 };
+
+export function newerEpochObserved(stream?: PrivateStream): boolean {
+  return stream?.newestObservedEpoch != null && stream.newestObservedEpoch > STATE.epoch;
+}
 
 function publishOwnUpdate(
   update: WebSocketMarketUpdate,
@@ -219,9 +224,22 @@ export async function runMarketDataLoop(
 
       const update = event.update;
       if (update.assetId !== book.assetId) continue;
-      if (update.epoch !== STATE.epoch) {
+      if (update.epoch < STATE.epoch) {
         const previous = STATE.settlingEpochs.get(update.epoch);
         if (previous) applySettlingUpdate(previous, update, trading);
+        continue;
+      }
+
+      if (context.privateStream.disconnected) {
+        context.privateStream.disconnected = false;
+        invalidate("orderbook subscription resumed", true);
+      }
+      if (update.epoch > STATE.epoch) {
+        const stream = context.privateStream;
+        if (stream.newestObservedEpoch == null || update.epoch > stream.newestObservedEpoch) {
+          stream.newestObservedEpoch = update.epoch;
+          trading.publish({ type: "newer-epoch-observed", epoch: update.epoch });
+        }
         continue;
       }
 
@@ -235,10 +253,6 @@ export async function runMarketDataLoop(
         lastUpdate = null;
       }
 
-      if (context.privateStream.disconnected) {
-        context.privateStream.disconnected = false;
-        invalidate("orderbook subscription resumed", true);
-      }
       if (book.closed) continue;
 
       if (update.type === "resolution") {
