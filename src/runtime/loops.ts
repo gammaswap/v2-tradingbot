@@ -262,6 +262,14 @@ async function reconcileSettlingEpoch(wallet: Wallet, previous: SettlingEpoch): 
   }
 }
 
+export async function reconcileSettlingEpochs(wallet: Wallet): Promise<void> {
+  await Promise.all(
+    Array.from(STATE.settlingEpochs.values(), (previous) =>
+      reconcileSettlingEpoch(wallet, previous),
+    ),
+  );
+}
+
 export async function runAssetEpochCheck(
   wallet: Wallet,
   stream?: PrivateStream,
@@ -278,11 +286,7 @@ export async function runAssetEpochCheck(
     markResolved: markFairValueStale,
   });
   if (result.resolved) resolveOwnOrderEpoch();
-  await Promise.all(
-    Array.from(STATE.settlingEpochs.values(), (previous) =>
-      reconcileSettlingEpoch(wallet, previous),
-    ),
-  );
+  await reconcileSettlingEpochs(wallet);
   logger.info("asset refreshed:", STATE.asset);
   logger.info("=============runAssetEpochCheck:end============================");
   return result;
