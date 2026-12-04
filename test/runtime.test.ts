@@ -87,6 +87,7 @@ beforeEach(() => {
     asks: [],
   };
   STATE.fairValue = null;
+  STATE.staleQuoteCheck = null;
   STATE.quoteModel = null;
   STATE.oracle.price = null;
   STATE.inventorySeq = null;
@@ -491,18 +492,12 @@ describe("stale reference price", () => {
   const emptyPending = { buys: [], sells: [] };
   const openPending = { buys: [{ id: "open-order" }], sells: [] };
 
-  async function cancelAndAdvanceTimers() {
-    const promise = cancelQuotesWhileStale({} as never);
-    await vi.runAllTimersAsync();
-    await promise;
-  }
+  const wallet = {} as never;
 
   it("cancels resting quotes when quote maintenance pauses", async () => {
     apiGetPending.mockResolvedValue(openPending);
 
-    const promise = runQuoteMaintenance({} as never);
-    await vi.runAllTimersAsync();
-    await promise;
+    await runQuoteMaintenance(wallet);
 
     expect(apiGetPending).toHaveBeenCalledWith(STATE.account, 4n);
     expect(apiCancelOrder).toHaveBeenCalledOnce();
@@ -516,13 +511,17 @@ describe("stale reference price", () => {
     async (side) => {
       apiGetPending.mockResolvedValue({ ...emptyPending, [side]: [{ id: "open-order" }] });
 
-      await cancelAndAdvanceTimers();
-      await cancelAndAdvanceTimers();
+      await cancelQuotesWhileStale(wallet);
+      await vi.advanceTimersByTimeAsync(999);
+      await cancelQuotesWhileStale(wallet);
+      expect(apiGetPending).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      await cancelQuotesWhileStale(wallet);
       expect(apiGetPending).toHaveBeenCalledTimes(2);
       expect(apiCancelOrder).toHaveBeenCalledTimes(2);
 
       STATE.epoch = 5n;
-      await cancelAndAdvanceTimers();
+      await cancelQuotesWhileStale(wallet);
       expect(apiGetPending).toHaveBeenLastCalledWith(STATE.account, 5n);
       expect(apiCancelOrder).toHaveBeenCalledTimes(3);
       expect(apiCancelOrder).toHaveBeenLastCalledWith(expect.anything(), 5n, ZeroHash);
@@ -535,58 +534,64 @@ describe("stale reference price", () => {
       .mockResolvedValueOnce(emptyPending)
       .mockResolvedValueOnce(openPending);
 
-    await cancelAndAdvanceTimers();
+    await cancelQuotesWhileStale(wallet);
     expect(apiCancelOrder).toHaveBeenCalledTimes(1);
-    await cancelAndAdvanceTimers();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await cancelQuotesWhileStale(wallet);
     expect(apiCancelOrder).toHaveBeenCalledTimes(1);
-    await cancelAndAdvanceTimers();
+    await cancelQuotesWhileStale(wallet);
+    expect(apiGetPending).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await cancelQuotesWhileStale(wallet);
     expect(apiCancelOrder).toHaveBeenCalledTimes(2);
     expect(apiGetPending).toHaveBeenCalledTimes(3);
   });
 
-  it("throttles checks even when there are no pending orders", async () => {
-    apiGetPending.mockResolvedValue(emptyPending);
-    let finished = false;
-    const promise = cancelQuotesWhileStale({} as never).then(() => {
-      finished = true;
-    });
-
-    await vi.advanceTimersByTimeAsync(1_999);
-    expect(finished).toBe(false);
-    expect(apiCancelOrder).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    await promise;
-    expect(finished).toBe(true);
+  it("starts the retry interval after an in-flight cancellation finishes", async () => {
+    apiGetPending.mockResolvedValue(openPending);
+    let finish!: () => void;
+    apiCancelOrder.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const first = cancelQuotesWhileStale(wallet);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await cancelQuotesWhileStale(wallet);
+    expect(apiGetPending).toHaveBeenCalledOnce();
+    finish();
+    await first;
+    await cancelQuotesWhileStale(wallet);
+    expect(apiGetPending).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await cancelQuotesWhileStale(wallet);
+    expect(apiCancelOrder).toHaveBeenCalledTimes(2);
   });
 
-  it("retries a failed cancel on the next call while orders remain", async () => {
+  it("retries a failed cancel after the deadline while orders remain", async () => {
     apiGetPending.mockResolvedValue(openPending);
     apiCancelOrder.mockRejectedValueOnce(new Error("network")).mockResolvedValue(undefined);
 
-    await cancelAndAdvanceTimers();
+    await cancelQuotesWhileStale(wallet);
+    await cancelQuotesWhileStale(wallet);
     expect(apiCancelOrder).toHaveBeenCalledTimes(1);
-    await cancelAndAdvanceTimers();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await cancelQuotesWhileStale(wallet);
     expect(apiGetPending).toHaveBeenCalledTimes(2);
     expect(apiCancelOrder).toHaveBeenCalledTimes(2);
   });
 
-  it("throttles a failed pending lookup and checks again on the next call", async () => {
+  it("throttles a failed pending lookup and checks again after the deadline", async () => {
     apiGetPending
       .mockRejectedValueOnce(new Error("lookup unavailable"))
       .mockResolvedValue(openPending);
-    let finished = false;
-    const promise = cancelQuotesWhileStale({} as never).then(() => {
-      finished = true;
-    });
-
-    await vi.advanceTimersByTimeAsync(1_999);
-    expect(finished).toBe(false);
+    await cancelQuotesWhileStale(wallet);
+    await cancelQuotesWhileStale(wallet);
+    expect(apiGetPending).toHaveBeenCalledOnce();
     expect(apiCancelOrder).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    await promise;
-    expect(finished).toBe(true);
-
-    await cancelAndAdvanceTimers();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await cancelQuotesWhileStale(wallet);
     expect(apiGetPending).toHaveBeenCalledTimes(2);
     expect(apiCancelOrder).toHaveBeenCalledOnce();
   });

@@ -75,6 +75,7 @@ beforeEach(() => {
   cancelQuotesWhileStale.mockClear();
   cancelQuotesForExpiredEpoch.mockClear();
   STATE.fairValue = null;
+  STATE.staleQuoteCheck = null;
   STATE.inventorySeq = null;
   STATE.resolvedEpoch = null;
   STATE.expiredEpoch = null;
@@ -417,7 +418,8 @@ describe("coordinator step", () => {
     expect(cancelQuotesWhileStale).toHaveBeenCalledOnce();
   });
 
-  it("leaves quotes alone while the reference price is fresh", async () => {
+  it("clears the stale retry deadline and resumes quoting on fresh pricing", async () => {
+    STATE.staleQuoteCheck = { epoch: STATE.epoch, nextCheckAt: Date.now() + 1_000 };
     STATE.oracle.stale = false;
     STATE.fairValue = {
       protocolPrice: 500_000,
@@ -433,6 +435,8 @@ describe("coordinator step", () => {
     await promise;
 
     expect(cancelQuotesWhileStale).not.toHaveBeenCalled();
+    expect(STATE.staleQuoteCheck).toBeNull();
+    expect(runQuoteMaintenance).toHaveBeenCalledOnce();
   });
 
   it("does not run trading loops for a resolved asset", async () => {

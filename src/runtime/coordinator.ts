@@ -220,8 +220,12 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   if (!CFG.IS_TAKER) {
     if (isCurrentEpochExpired(STATE)) {
       await cancelQuotesForExpiredEpoch(wallet);
-    } else if (!localBook.closed && shouldPauseForFairValue(STATE.book)) {
-      await cancelQuotesWhileStale(wallet);
+    } else if (!localBook.closed) {
+      if (shouldPauseForFairValue(STATE.book)) {
+        await cancelQuotesWhileStale(wallet);
+      } else {
+        STATE.staleQuoteCheck = null;
+      }
     }
   }
   let bookReady = context.bookReady && !localBook.needsResync;

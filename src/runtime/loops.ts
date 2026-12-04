@@ -74,6 +74,7 @@ import { PROTOCOL_TICK_SIZE } from "../utils/protocolPrice.js";
 import { Logger } from "../utils/logger.js";
 
 const logger = new Logger("loops");
+const STALE_QUOTE_RETRY_MS = 1_000;
 
 /**
  * Whether this bot's asset has resting orders in `epoch`. The account's
@@ -372,27 +373,24 @@ export async function cancelQuotesForExpiredEpoch(wallet: Wallet): Promise<void>
   }
 }
 
-/**
- * Pausing alone leaves existing quotes resting at prices derived from the last
- * reference price. Cancel them once per stale episode; a failed cancel is
- * retried on the next call.
- */
-export async function cancelQuotesWhileStale(wallet: Wallet) {
+/** Recheck for resting quotes while pricing stays stale. */
+export async function cancelQuotesWhileStale(wallet: Wallet): Promise<void> {
   const epoch = STATE.epoch;
   if (isEpochResolved(STATE, epoch)) return;
+  const previous = STATE.staleQuoteCheck;
+  if (previous?.epoch === epoch && nowMs() < previous.nextCheckAt) return;
+
+  const check = { epoch, nextCheckAt: Infinity };
+  STATE.staleQuoteCheck = check;
   try {
-    if (await hasPendingOrders(epoch)) {
-      await sleep(1000);
-      if (STATE.epoch !== epoch || isEpochResolved(STATE, epoch)) return;
-      await apiCancelOrder(wallet, epoch, ZeroHash);
-      logger.warn("reference price stale: cancelled resting quotes", {
-        epoch: STATE.epoch.toString(),
-      });
-    }
-  } catch (e: unknown) {
-    logger.warn("reference price stale: cancel-all failed, will retry", errorMessage(e));
+    if (!(await hasPendingOrders(epoch))) return;
+    if (STATE.epoch !== epoch || isEpochResolved(STATE, epoch)) return;
+    await apiCancelOrder(wallet, epoch, ZeroHash);
+    logger.warn("reference price stale: cancelled resting quotes", { epoch: epoch.toString() });
+  } catch (error: unknown) {
+    logger.warn("stale quote check or cancellation failed:", errorMessage(error));
   } finally {
-    await sleep(1000 * 2);
+    check.nextCheckAt = nowMs() + STALE_QUOTE_RETRY_MS;
   }
 }
 
@@ -479,6 +477,7 @@ export async function runQuoteMaintenance(
 
   if (!canTradeCurrentAsset(STATE)) return;
   if (shouldPauseForFairValue(book)) return "paused";
+  STATE.staleQuoteCheck = null;
 
   const batchEpoch = STATE.epoch;
   const batchInventory = STATE.invBase;

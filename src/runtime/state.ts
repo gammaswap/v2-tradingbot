@@ -60,6 +60,7 @@ export type SharpMovePause = {
 
 export type RuntimeState = {
   makerQuoteReference: { epoch: bigint; price: number } | null;
+  staleQuoteCheck: { epoch: bigint; nextCheckAt: number } | null;
   sharpMovePause: SharpMovePause | null;
   settlingEpochs: Map<bigint, SettlingEpoch>;
   asset: Asset | null;
@@ -164,6 +165,7 @@ export function createInitialState(config = CFG): RuntimeState {
     lastMid: config.AGGRESSION_CENTER_PRICE,
     quoteModel: null,
     makerQuoteReference: null,
+    staleQuoteCheck: null,
     sharpMovePause: null,
     fairValue: null,
     oracle: {
