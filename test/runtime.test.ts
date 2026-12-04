@@ -1,3 +1,4 @@
+import { encodeAssetId } from "../src/utils/assetIdUtils.js";
 import { RuntimeEventQueue } from "../src/runtime/events.js";
 import { createLocalOrderBookState, installBookSnapshot } from "../src/runtime/orderbookReducer.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -29,6 +30,14 @@ vi.mock("../src/api/api.js", () => ({
   apiCancelReplaceOrder,
 }));
 
+const { subscribePrice } = vi.hoisted(() => ({ subscribePrice: vi.fn() }));
+vi.mock("@gammaswap/v2-exchange-sdk", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@gammaswap/v2-exchange-sdk")>()),
+  createOracleWebSocketClient: () => ({ subscribePrice, close: vi.fn() }),
+}));
+
+const { startOracleFeed } = await import("../src/runtime/oracle.js");
+const { runCoordinatorStep } = await import("../src/runtime/coordinator.js");
 const { SharpMoveProtection } = await import("../src/runtime/sharpMove.js");
 const { runMarketDataLoop } = await import("../src/runtime/marketData.js");
 const { STATE } = await import("../src/runtime/state.js");
@@ -1054,6 +1063,192 @@ describe("active quote batches", () => {
     expect(apiCancelReplaceOrder).toHaveBeenCalledOnce();
     expect(apiSendOrder).not.toHaveBeenCalled();
     await protection.stop();
+  });
+
+  it("ignores a late cancel-all failure after the epoch rolls over", async () => {
+    await runWithBotContext(botContext, async () => {
+      const protection = new SharpMoveProtection(wallet);
+      const oldSweep = deferred<typeof replaced>();
+      apiCancelOrder.mockReturnValueOnce(oldSweep.promise).mockResolvedValue({
+        data: { status: "CANCELLED" },
+      });
+      botContext.config.QUOTE_SHARP_MOVE_TICKS = 30;
+      const state = botContext.state;
+      const assetId = encodeAssetId(123, 2, 0, 900, "500000", 0);
+      botContext.config.ASSET_ID = assetId.toString();
+      state.asset = asset(4n, { assetId });
+      state.makerQuoteReference = { epoch: 4n, price: 500_000 };
+      try {
+        protection.onFairValue(530_000);
+        expect(state.sharpMovePause?.sweepInFlight).toBe(true);
+        apiGetAsset.mockResolvedValue(asset(5n, { assetId }));
+        apiGetAssetAtEpoch.mockResolvedValue(asset(4n, { assetId, isResolved: true }));
+        apiGetPosition.mockResolvedValue({ assetId, epoch: 4n, size: 0n, side: false });
+        apiGetClaimable.mockResolvedValue({ claimable: 0n });
+        await runAssetEpochCheck(wallet);
+        expect(state.epoch).toBe(5n);
+        expect(state.sharpMovePause).toBeNull();
+        expect(state.makerQuoteReference).toBeNull();
+
+        state.makerQuoteReference = { epoch: 5n, price: 600_000 };
+        protection.onFairValue(570_000);
+        const newPause = state.sharpMovePause;
+        oldSweep.reject(new Error("late failure for epoch 4"));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(state.sharpMovePause).toBe(newPause);
+        expect(newPause).toMatchObject({
+          epoch: 5n,
+          needsSweep: false,
+          sweepInFlight: false,
+          sweepCount: 1,
+        });
+        expect(apiCancelOrder.mock.calls.map(([, epoch]) => epoch)).toEqual([4n, 5n]);
+      } finally {
+        oldSweep.resolve(replaced);
+        await protection.stop();
+      }
+    });
+  });
+
+  it("pulls quotes during a stalled replacement and requotes only after its late order is cleared", async () => {
+    await runWithBotContext(botContext, async () => {
+      const { state, config } = botContext;
+      Object.assign(config, {
+        FAIR_VALUE_VOL: 1,
+        FAIR_VALUE_PAYS_ABOVE_STRIKE: true,
+        FAIR_VALUE_STALE_MS: 60_000,
+        QUOTE_SHARP_MOVE_TICKS: 30,
+        QUOTE_REPRICE_TICKS: 10,
+        QUOTE_RESUME_QUIET_MS: 1_000,
+        ORACLE_NOTIFY_MIN_CHANGE_TICKS: 100,
+        ORACLE_NOTIFY_INTERVAL_MS: 10_000,
+      });
+      state.oracle.symbolId = "1";
+      const market = new RuntimeEventQueue();
+      const protection = new SharpMoveProtection(wallet);
+      const feed = await startOracleFeed(market, (price) => protection.onFairValue(price));
+      const { onPrice } = subscribePrice.mock.lastCall![1];
+      const publishSpot = (price: bigint) =>
+        onPrice({ price, symbolId: 1n, ts: BigInt(Date.now()) });
+      publishSpot(500_000n);
+      const localBook = createLocalOrderBookState(123n);
+      installBookSnapshot(localBook, state.book!);
+      const controller = new AbortController();
+      const ctx = {
+        wallet,
+        localBook,
+        privateStream: liveStream(),
+        queue: new RuntimeEventQueue(),
+        requestSweep: () => protection.requestSweep(),
+        bookReady: true,
+        assetReady: true,
+        nextPrivateRefresh: Infinity,
+        nextEpochCheck: Infinity,
+        nextQuote: 0,
+        nextAggression: Infinity,
+        balanceRefreshPending: false,
+      };
+      const marketTask = runMarketDataLoop(ctx, market, ctx.queue, controller.signal);
+      addPendingBuy("old", 300_000);
+      const post = deferred<typeof replaced>();
+      const started = deferred<void>();
+      apiCancelReplaceOrder.mockImplementationOnce((_wallet, _order, prepared) => {
+        prepared("late");
+        started.resolve();
+        return post.promise;
+      });
+      const firstSweep = deferred<{ data: { status: string } }>();
+      const cancelled = { data: { status: "CANCELLED" } };
+      apiCancelOrder.mockReturnValueOnce(firstSweep.promise).mockResolvedValue(cancelled);
+      const batch = runBatch(ctx.privateStream);
+      try {
+        await started.promise;
+        publishSpot(500_200n);
+        expect(state.fairValue!.protocolPrice - state.makerQuoteReference!.price).toBe(30_000);
+        expect(apiCancelOrder).toHaveBeenCalledWith(wallet, 4n, ZeroHash, expect.any(BigInt));
+        const pause = state.sharpMovePause!;
+        const initialDeadline = pause.quietUntil;
+        await vi.advanceTimersByTimeAsync(100);
+        publishSpot(500_400n);
+        expect(pause.quietUntil).toBe(initialDeadline + 100);
+        expect(apiCancelOrder).toHaveBeenCalledTimes(1);
+        firstSweep.resolve(cancelled);
+        post.reject(new Error("response timed out"));
+        expect(await batch).toBe("paused");
+        expect(apiSendOrder).not.toHaveBeenCalled();
+
+        let snapshotSeq = 1n;
+        apiGetPending.mockImplementation(async () => ({
+          assetId: 123n,
+          epoch: 4n,
+          seqId: snapshotSeq,
+          buys: [],
+          sells: [],
+        }));
+        apiGetPosition.mockImplementation(async () => ({
+          assetId: 123n,
+          epoch: 4n,
+          bookSeqId: snapshotSeq,
+          size: 0n,
+          side: false,
+        }));
+        apiGetBalance.mockResolvedValue({ balance: 1_000_000_000n, pending: 0n });
+        await vi.advanceTimersByTimeAsync(1_000);
+        ctx.queue.publish({ type: "oracle-state-changed" });
+        await runCoordinatorStep(ctx);
+        expect(apiGetPending).toHaveBeenCalled();
+        expect(state.pending.size).toBe(0);
+        expect(state.sharpMovePause).toBe(pause);
+        expect(apiSendOrder).not.toHaveBeenCalled();
+
+        const { order } = state.ownOrders.orders.get("late")!;
+        const data = {
+          orderId: order.id,
+          assetId: 123n,
+          epoch: 4n,
+          price: BigInt(order.price),
+          size: BigInt(order.size),
+          side: order.side,
+          arrivalTime: 1n,
+          tif: "ALO",
+          type: "LIMIT",
+        };
+        market.publish({
+          type: "market",
+          update: { type: "order", assetId: 123n, epoch: 4n, seqId: 2n, data },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(state.pending.has("late")).toBe(true);
+        expect(apiCancelOrder).toHaveBeenCalledTimes(2);
+        expect(apiSendOrder).not.toHaveBeenCalled();
+
+        market.publish({
+          type: "market",
+          update: {
+            type: "cancel",
+            assetId: 123n,
+            epoch: 4n,
+            seqId: 3n,
+            data: { ...data, cancelId: "late" },
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        snapshotSeq = 3n;
+        expect(state.pending.size).toBe(0);
+        expect(state.sharpMovePause).toBe(pause);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await runCoordinatorStep(ctx);
+        expect(state.sharpMovePause).toBeNull();
+        expect(state.makerQuoteReference?.price).toBe(state.fairValue!.protocolPrice);
+        expect(apiSendOrder).toHaveBeenCalled();
+      } finally {
+        firstSweep.resolve(cancelled);
+        post.resolve(replaced);
+        controller.abort();
+        market.wake();
+        await Promise.all([marketTask, batch, feed.close(), protection.stop()]);
+      }
+    });
   });
 
   it("pauses before placements when pricing becomes unavailable during replacements", async () => {
