@@ -1,4 +1,10 @@
-import { applyBalanceSnapshot, confirmedReservations, projectedBalance } from "./accountBalance.js";
+import {
+  additionalMargin,
+  publishLocalBalance,
+  applyBalanceSnapshot,
+  confirmedReservations,
+  projectedBalance,
+} from "./accountBalance.js";
 import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE } from "./context.js";
 import {
   apiCancelOrder,
@@ -359,10 +365,10 @@ export async function refreshPrivateState(
       baseBal: STATE.baseBal,
       invBase: STATE.invBase,
     });
-    if (!ordersApplied || !positionApplied || position.bookSeqId == null) return null;
+    if (!balanceApplied || !ordersApplied || !positionApplied || position.bookSeqId == null)
+      return null;
     tracking.verified =
       stable &&
-      balanceApplied &&
       balance.txId != null &&
       position.txId != null &&
       balance.txId >= position.txId &&
@@ -469,6 +475,37 @@ function streamReady(stream?: PrivateStream): boolean {
   return !stream || (!stream.disconnected && stream.seqId != null && !newerEpochObserved(stream));
 }
 
+class LocalSubmissionSkipped extends Error {}
+
+function prepareFundedOrder(intent: TrackedOrderIntent, hash: string, usingLocal: boolean): void {
+  if (intent.kind === "cancel") return;
+  if (
+    STATE.balanceTracking.requiredTxId > 0n ||
+    (usingLocal && !publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding()))
+  ) {
+    throw new LocalSubmissionSkipped("waiting for verified collateral");
+  }
+  const existing = STATE.ownOrders.orders.get(hash);
+  if (usingLocal && existing && existing.status !== "submitted")
+    throw new LocalSubmissionSkipped("order already observed");
+  if (usingLocal && !existing) {
+    const target =
+      intent.kind === "cancel-replace" ? STATE.pending.get(intent.targetOrderHash) : undefined;
+    if (additionalMargin(intent, target) > BigInt(STATE.baseBal)) {
+      throw new LocalSubmissionSkipped("insufficient available collateral");
+    }
+  }
+  prepareOwnOrder(intent, hash);
+  if (usingLocal) publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding());
+}
+
+function handleLocalSkip(intent: TrackedOrderIntent, error: unknown): boolean {
+  if (!(error instanceof LocalSubmissionSkipped)) return false;
+  if (intent.expectedOrderHash) ORDER_INTENTS.markUnknown(intent);
+  else ORDER_INTENTS.markUnfulfillable(intent);
+  return true;
+}
+
 export async function runQuoteMaintenance(
   wallet: Wallet,
   stream?: PrivateStream,
@@ -499,6 +536,12 @@ export async function runQuoteMaintenance(
   if (shouldPauseForFairValue(book)) return "paused";
   STATE.staleQuoteCheck = null;
 
+  const usingLocal = STATE.balanceTracking.verified;
+  if (
+    STATE.balanceTracking.requiredTxId > 0n ||
+    (usingLocal && !publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding()))
+  )
+    return "paused";
   const batchEpoch = STATE.epoch;
   const batchInventory = STATE.invBase;
   const {
@@ -672,7 +715,7 @@ export async function runQuoteMaintenance(
           replacementNonce: intent.replacementNonce!,
         },
         (orderHash) => {
-          prepareOwnOrder(intent, orderHash);
+          prepareFundedOrder(intent, orderHash, usingLocal);
         },
       );
       handleCancelReplaceResponse(intent, response);
@@ -683,6 +726,7 @@ export async function runQuoteMaintenance(
         cancelId: instr.cancelId,
       });
     } catch (e: unknown) {
+      if (handleLocalSkip(intent, e)) return;
       if (!handleOrderExpiryError(intent, e)) {
         ORDER_INTENTS.markUnknown(intent);
       }
@@ -796,12 +840,13 @@ export async function runQuoteMaintenance(
           nonce: intent.nonce,
         },
         (orderHash) => {
-          prepareOwnOrder(intent, orderHash);
+          prepareFundedOrder(intent, orderHash, usingLocal);
         },
       );
       handlePlaceOrderResponse(intent, response);
       logger.info("placed order", { price: instr.price, size: instr.size, side: instr.side });
     } catch (e: unknown) {
+      if (handleLocalSkip(intent, e)) return;
       if (!handleOrderExpiryError(intent, e)) {
         ORDER_INTENTS.markUnknown(intent);
       }
@@ -946,6 +991,12 @@ export async function runAggression(wallet: Wallet) {
     return;
   }
 
+  const usingLocal = STATE.balanceTracking.verified;
+  if (
+    STATE.balanceTracking.requiredTxId > 0n ||
+    (usingLocal && !publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding()))
+  )
+    return;
   const currTime = nowMs();
   const tradeDelay = jitter(CFG.AGGRESS_MS, CFG.AGGRESS_JITTER_MS);
   const msSinceLastTrade = currTime - STATE.lastTradeTime;
@@ -1078,7 +1129,7 @@ export async function runAggression(wallet: Wallet) {
         nonce: intent.nonce,
       },
       (orderHash) => {
-        prepareOwnOrder(intent, orderHash);
+        prepareFundedOrder(intent, orderHash, usingLocal);
       },
     );
     handlePlaceOrderResponse(intent, resp);
@@ -1093,6 +1144,7 @@ export async function runAggression(wallet: Wallet) {
     const balance = await apiGetBalance();
     applyBalanceSnapshot(STATE, balance);
   } catch (e: unknown) {
+    if (handleLocalSkip(intent, e)) return;
     if (!handleOrderExpiryError(intent, e)) ORDER_INTENTS.markUnknown(intent);
     logger.warn("aggression error:", errorMessage(e));
   } finally {

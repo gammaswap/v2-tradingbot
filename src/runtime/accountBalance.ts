@@ -80,6 +80,14 @@ export function confirmedReservations(state: RuntimeState): bigint {
   return confirmed;
 }
 
+export function additionalMargin(
+  order: Pick<PendingOrder, "side" | "size" | "price">,
+  target?: PendingOrder,
+): bigint {
+  const extra = reservedMargin(order) - (target ? reservedMargin(target) : 0n);
+  return extra > 0n ? extra : 0n;
+}
+
 export function orderReservations(
   state: RuntimeState,
   intents: readonly TrackedOrderIntent[],
@@ -96,9 +104,23 @@ export function orderReservations(
 
     const target =
       intent.kind === "cancel-replace" ? epochState.pending.get(intent.targetOrderHash) : undefined;
-    const extra = reservedMargin(tracked.order) - (target ? reservedMargin(target) : 0n);
-    if (extra > 0n) submitted += extra;
+    submitted += additionalMargin(tracked.order, target);
   }
 
   return { confirmed, submitted };
+}
+
+export function publishLocalBalance(
+  state: RuntimeState,
+  intents: readonly TrackedOrderIntent[],
+): boolean {
+  if (!state.balanceTracking.verified) return false;
+  const total = projectedBalance(state.balanceTracking);
+  if (total == null) return false;
+  const { confirmed, submitted } = orderReservations(state, intents);
+  const available = total - confirmed - submitted;
+  if (available < 0n) return false;
+  state.accountBalance = protocolValueToSafeNumber(total, "account balance");
+  state.baseBal = protocolValueToSafeNumber(available, "available base balance");
+  return true;
 }

@@ -1,3 +1,4 @@
+import { publishLocalBalance } from "./accountBalance.js";
 import type { Wallet } from "ethers";
 import {
   RUNTIME_CFG as CFG,
@@ -277,9 +278,23 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     context.nextEpochCheck = nowMs() + EPOCH_CHECK_MS;
   }
 
-  // Own fills update inventory over the stream. Available collateral still comes from HTTP.
+  const publishVerifiedBalance = () =>
+    !localBook.closed &&
+    !localBook.needsResync &&
+    !context.privateStream.disconnected &&
+    context.privateStream.seqId != null &&
+    !newerEpochObserved(context.privateStream) &&
+    Array.from(STATE.settlingEpochs.values()).every((epoch) => epoch.streamSeq != null) &&
+    STATE.balanceTracking.verified &&
+    publishLocalBalance(STATE, INTENTS.getOutstanding());
   const wasWaitingForBalance = context.balanceRefreshPending;
-  context.balanceRefreshPending ||= actions.activeFillOccurred;
+  const needsBalance =
+    (actions.activeFillOccurred ||
+      STATE.balanceTracking.requiredTxId > 0n ||
+      STATE.balanceTracking.verified) &&
+    !publishVerifiedBalance();
+  if (needsBalance) STATE.balanceTracking.verified = false;
+  context.balanceRefreshPending ||= needsBalance;
 
   const pause = STATE.sharpMovePause;
   const verificationDue = pause != null && nowMs() >= verificationDeadline(context);
@@ -327,7 +342,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
       }
     }
   } else if (
-    actions.activeFillOccurred &&
+    needsBalance &&
     !wasWaitingForBalance &&
     !localBook.closed &&
     !context.privateStream.disconnected &&
@@ -336,6 +351,11 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     context.balanceRefreshPending = !(await refreshAccountBalance());
   }
 
+  // Market events can arrive while either HTTP refresh is running.
+  if (STATE.balanceTracking.requiredTxId > 0n) context.balanceRefreshPending = true;
+  if (fullRefreshDue && STATE.balanceTracking.verified && !publishVerifiedBalance()) {
+    context.balanceRefreshPending = true;
+  }
   if (context.balanceRefreshPending && (fullRefreshDue || !wasWaitingForBalance)) {
     context.nextPrivateRefresh = Math.min(context.nextPrivateRefresh, nowMs() + EPOCH_CHECK_MS);
   }

@@ -854,6 +854,36 @@ describe("active quote batches", () => {
     });
   });
 
+  it("reserves collateral before sending concurrent quotes and discards unfunded intents", async () => {
+    const tracking = botContext.state.balanceTracking;
+    Object.assign(tracking, {
+      verified: true,
+      snapshotUsable: true,
+      snapshot: { txId: 1n, balance: 1_000_000_000n },
+    });
+    let sent = 0;
+    apiSendOrder.mockImplementation(async (_wallet, order, onPrepared) => {
+      if (sent === 0) {
+        // Only the first planned quote can still be funded when the batch starts sending.
+        const price = order.side === "buy" ? order.price : 1_000_000 - order.price;
+        tracking.snapshot = {
+          txId: 2n,
+          balance: (BigInt(order.size) * BigInt(price)) / 1_000_000n,
+        };
+      }
+      onPrepared(String(order.nonce));
+      sent++;
+      return accepted;
+    });
+    await runBatch();
+    expect(apiSendOrder.mock.calls.length).toBeGreaterThan(1);
+    expect(sent).toBe(1);
+    expect(botContext.state.baseBal).toBe(0);
+    expect(botContext.orderIntents.getOutstanding().map((intent) => intent.status)).toEqual([
+      "accepted",
+    ]);
+  });
+
   it.each(["place", "cancel-replace"] as const)(
     "settles every concurrent %s submission before requesting a reprice",
     async (kind) => {

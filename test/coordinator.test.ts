@@ -1,3 +1,4 @@
+import { acceptBalanceSnapshot } from "../src/runtime/accountBalance.js";
 import { registerOwnOrder, reconcileOwnOrderSnapshot } from "../src/runtime/ownOrders.js";
 import type {
   WebSocketOrderUpdate,
@@ -61,13 +62,23 @@ beforeEach(() => {
   vi.setSystemTime(1_700_000_000_000);
   // @ts-ignore
   RUNTIME_CFG.ASSET_ID = "1";
+  STATE.balanceTracking = createInitialState().balanceTracking;
   STATE.ownOrders = createInitialState().ownOrders;
   STATE.asset = asset();
   STATE.epoch = 1n;
   // @ts-ignore
   RUNTIME_CFG.IS_TAKER = false;
   apiGetBook.mockReset();
-  refreshAccountBalance.mockResolvedValue(true);
+  refreshAccountBalance.mockImplementation(async () => {
+    acceptBalanceSnapshot(STATE.balanceTracking, {
+      account: STATE.account,
+      ts: Date.now(),
+      txId: STATE.balanceTracking.requiredTxId,
+      balance: 10_000_000n,
+      pending: 0n,
+    });
+    return true;
+  });
   refreshPrivateState.mockClear();
   runAggression.mockClear();
   runAssetEpochCheck.mockResolvedValue({ changed: false, resolved: false });
@@ -343,6 +354,49 @@ describe("coordinator step", () => {
     await step;
     expect(refreshPrivateState).toHaveBeenCalledOnce();
     expect(ctx.nextPrivateRefresh).toBe(Date.now() + RUNTIME_CFG.PRIVATE_REFRESH_MS);
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+  });
+
+  it("uses verified remaining reservations for a self-trade without a balance request", async () => {
+    const ctx = context();
+    const order = {
+      id: "resting",
+      size: 7_000_000,
+      price: 400_000,
+      side: "buy" as const,
+      epoch: 1n,
+      account: "me",
+      time: 0,
+    };
+    STATE.pending.set(order.id, order);
+    Object.assign(STATE.balanceTracking, {
+      verified: true,
+      snapshotUsable: true,
+      snapshot: { txId: 100n, balance: 10_000_000n },
+    });
+    ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
+    await runCoordinatorStep(ctx);
+    expect(STATE.baseBal).toBe(7_200_000);
+    expect(refreshAccountBalance).not.toHaveBeenCalled();
+    expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+  });
+
+  it("holds placements when the balance response still precedes the settled fill", async () => {
+    const ctx = context();
+    STATE.balanceTracking.requiredTxId = 101n;
+    refreshAccountBalance.mockImplementationOnce(async () => {
+      acceptBalanceSnapshot(STATE.balanceTracking, {
+        account: STATE.account,
+        ts: Date.now(),
+        txId: 100n,
+        balance: 10_000_000n,
+        pending: 0n,
+      });
+      return true;
+    });
+    ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
+    await runCoordinatorStep(ctx);
+    expect(ctx.balanceRefreshPending).toBe(true);
     expect(runQuoteMaintenance).not.toHaveBeenCalled();
   });
 
