@@ -446,19 +446,60 @@ describe("coordinator step", () => {
     expect(runAggression).not.toHaveBeenCalled();
   });
 
-  it("cancels expired maker quotes and waits for an asset check without placing", async () => {
-    STATE.asset!.expiration = 1_700_000_000n;
-    const stepContext = context();
+  it("discovers expiry on a quiet stream and retries one second after a slow lookup finishes", async () => {
+    const ctx = context();
+    ctx.nextEpochCheck = Date.now() + 1_000;
+    ctx.nextQuote = Date.now() + 60_000;
+    STATE.asset!.expiration = BigInt(ctx.nextEpochCheck / 1_000);
+    runAssetEpochCheck.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      return { changed: false, resolved: false };
+    });
 
-    const step = runCoordinatorStep(stepContext);
-    await vi.advanceTimersByTimeAsync(0);
-    await step;
-
+    const first = runCoordinatorStep(ctx);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(runAssetEpochCheck).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
     expect(cancelQuotesForExpiredEpoch).toHaveBeenCalledOnce();
-    expect(cancelQuotesWhileStale).not.toHaveBeenCalled();
+    expect(runAssetEpochCheck).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1_500);
+    await first;
+
+    const retry = runCoordinatorStep(ctx);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(runAssetEpochCheck).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    await retry;
+    expect(runAssetEpochCheck).toHaveBeenCalledTimes(2);
     expect(runQuoteMaintenance).not.toHaveBeenCalled();
     expect(runAggression).not.toHaveBeenCalled();
-    expect(stepContext.nextQuote).toBe(stepContext.nextEpochCheck);
+  });
+
+  it("cancels stale quotes on a local tick while the epoch and WebSocket are quiet", async () => {
+    const ctx = context();
+    ctx.nextEpochCheck = Date.now();
+    ctx.nextQuote = Date.now() + 60_000;
+    STATE.oracle.stale = false;
+    STATE.fairValue = {
+      protocolPrice: 500_000,
+      probability: 0.5,
+      spot: 500_000n,
+      strike: 500_000n,
+      expiresInSec: 900,
+      updatedAtMs: Date.now() - RUNTIME_CFG.FAIR_VALUE_STALE_MS,
+    };
+
+    const fresh = runCoordinatorStep(ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    await fresh;
+    expect(cancelQuotesWhileStale).not.toHaveBeenCalled();
+
+    const stale = runCoordinatorStep(ctx);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await stale;
+    expect(cancelQuotesWhileStale).toHaveBeenCalledOnce();
+    expect(runAssetEpochCheck).not.toHaveBeenCalled();
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
   });
 
   it("ignores the inactive mode's expired timer", async () => {
@@ -569,6 +610,10 @@ describe("coordinator step", () => {
       ctx.queue.publish({ type: "market-resolved", epoch: 0n });
       await runCoordinatorStep(ctx);
       expect(reconcileSettlingEpochs).toHaveBeenCalledOnce();
+      const tick = runCoordinatorStep(ctx);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await tick;
+      expect(reconcileSettlingEpochs).toHaveBeenCalledTimes(2);
       expect(runAssetEpochCheck).not.toHaveBeenCalled();
     } finally {
       STATE.settlingEpochs.delete(0n);
