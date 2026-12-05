@@ -47,6 +47,34 @@ export function handleOrderExpiryError(intent: TrackedOrderIntent, error: unknow
   return true;
 }
 
+export function handleOrderRejectionError(intent: TrackedOrderIntent, error: unknown): boolean {
+  if (handleOrderExpiryError(intent, error)) return true;
+
+  if (
+    !ORDER_INTENTS.awaitsConfirmation(intent) ||
+    intent.kind === "cancel" ||
+    !(error instanceof HttpResponseError) ||
+    error.status !== 400 ||
+    typeof error.data !== "object" ||
+    error.data === null
+  ) {
+    return false;
+  }
+
+  const reason = (error.data as Record<string, unknown>).error;
+  if (typeof reason !== "string" || reason.length === 0) return false;
+
+  // A rejection on a retry cannot settle an earlier ambiguous submission.
+  if (intent.attempts > 1) return false;
+
+  ORDER_INTENTS.markCompleted(
+    intent,
+    intent.kind === "place" ? "order-rejected" : "replacement-failed",
+  );
+  startQuoteCooldown(intent, `submission rejected: ${reason}`);
+  return true;
+}
+
 function startQuoteCooldown(intent: TrackedOrderIntent, reason: string): void {
   QUOTE_COOLDOWNS.start(
     {

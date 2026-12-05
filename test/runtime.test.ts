@@ -1101,6 +1101,53 @@ describe("active quote batches", () => {
     expect(intent.status).toBe("completed");
   });
 
+  it("cools down rejected replacements and allows their originals to be cancelled on a changed ladder", async () => {
+    const { reconcileOwnOrderSnapshot, processOwnMarketUpdate } =
+      await import("../src/runtime/ownOrders.js");
+    addPendingBuy("old-1", 300_000);
+    addPendingBuy("old-2", 200_000);
+    runWithBotContext(botContext, () =>
+      reconcileOwnOrderSnapshot({
+        assetId: 123n,
+        epoch: 4n,
+        seqId: 1n,
+        ts: 1n,
+        buys: [...botContext.state.pending.values()],
+        sells: [],
+      }),
+    );
+    apiCancelReplaceOrder.mockImplementation(async (_wallet, input, onPrepared) => {
+      onPrepared("replacement-" + input.orderHash);
+      throw new HttpResponseError(400, "Bad Request", { error: "INVALID_SIZE" });
+    });
+
+    await runBatch();
+    expect(apiCancelReplaceOrder).toHaveBeenCalledTimes(2);
+    expect(botContext.orderIntents.getOutstanding("cancel-replace")).toEqual([]);
+    expect(botContext.state.ownOrders.orders.has("replacement-old-2")).toBe(false);
+    expect(botContext.state.pending.has("old-2")).toBe(true);
+    await runBatch();
+    expect(apiCancelReplaceOrder).toHaveBeenCalledTimes(2);
+
+    botContext.config.LEVELS_PER_SIDE = 1;
+    apiCancelOrder.mockImplementation(async (_wallet, epoch, hash) => {
+      runWithBotContext(botContext, () =>
+        processOwnMarketUpdate({
+          type: "cancel",
+          assetId: 123n,
+          epoch,
+          seqId: 2n,
+          data: { assetId: 123n, epoch, orderId: "cancel", cancelId: hash, arrivalTime: 1n },
+        }),
+      );
+      return { data: { status: "CANCELLED" } };
+    });
+    await runBatch();
+    expect(apiCancelOrder).toHaveBeenCalledWith(wallet, 4n, "old-2", expect.any(BigInt));
+    expect(botContext.state.pending.has("old-2")).toBe(false);
+    expect(botContext.orderIntents.getOutstanding("cancel")).toEqual([]);
+  });
+
   it("stops remaining batch phases after an explicit replacement expiry rejection", async () => {
     addPendingBuy("old-buy", 300_000);
     apiCancelReplaceOrder.mockRejectedValueOnce(

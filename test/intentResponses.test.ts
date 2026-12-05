@@ -1,3 +1,8 @@
+import {
+  registerOwnOrder,
+  prepareOwnOrder,
+  finishIntentSubmission,
+} from "../src/runtime/ownOrders.js";
 import { describe, expect, it } from "vitest";
 import { HttpResponseError } from "@gammaswap/v2-exchange-sdk";
 import { ORDER_INTENTS } from "../src/runtime/orderIntent.js";
@@ -7,6 +12,7 @@ import {
   handleCancelReplaceResponse,
   handleCancelResponse,
   handleOrderExpiryError,
+  handleOrderRejectionError,
   handlePlaceOrderResponse,
 } from "../src/runtime/intentResponses.js";
 
@@ -292,5 +298,76 @@ describe("order expiry rejection handling", () => {
     });
     expect(intent.status).toBe("completed");
     expect(bot.state.expiredEpoch).toBe(3n);
+  });
+});
+
+describe("HTTP submission rejection", () => {
+  it.each([1, 2])("handles a rejected replacement after %s attempt(s)", (attempts) => {
+    const bot = createBotContext({ ASSET_ID: "1" });
+    bot.state.epoch = 3n;
+    runWithBotContext(bot, () => {
+      registerOwnOrder({
+        id: "original",
+        account: "me",
+        epoch: 3n,
+        side: "sell",
+        price: 675_000,
+        size: 1_000_000,
+        time: 1,
+      });
+      const intent = bot.orderIntents.getOrCreate({
+        kind: "cancel-replace",
+        assetId: "1",
+        epoch: 3n,
+        slot: "sell:668000",
+        targetOrderHash: "original",
+        side: "sell",
+        price: 668_000,
+        size: 1_000_000,
+      });
+      for (let i = 0; i < attempts; i++) bot.orderIntents.markAttempted(intent);
+      prepareOwnOrder(intent, "replacement");
+      const handled = handleOrderRejectionError(
+        intent,
+        new HttpResponseError(400, "Bad Request", { error: "INVALID_SIZE" }),
+      );
+      expect(handled).toBe(attempts === 1);
+      if (!handled) bot.orderIntents.markUnknown(intent);
+      finishIntentSubmission(intent);
+      expect(bot.state.ownOrders.orders.has("original")).toBe(true);
+      expect(bot.state.ownOrders.orders.has("replacement")).toBe(attempts > 1);
+      expect(bot.orderIntents.getOutstanding()).toEqual(attempts === 1 ? [] : [intent]);
+      expect(
+        bot.quoteCooldowns.isCoolingDown({
+          assetId: "1",
+          epoch: 3n,
+          quoteSlot: "sell:668000",
+        }),
+      ).toBe(attempts === 1);
+    });
+  });
+
+  it.each([
+    new Error("timeout"),
+    new HttpResponseError(429, "Too Many Requests", { error: "RATE_LIMITED" }),
+    new HttpResponseError(500, "Internal Error", { error: "INTERNAL_ERROR" }),
+    new HttpResponseError(404, "Not Found", { error: "CANCEL_REPLACE_NOT_FOUND" }),
+    new HttpResponseError(400, "Bad Request", {}),
+  ])("preserves ambiguous submission protection for %s", (error) => {
+    const bot = createBotContext({ ASSET_ID: "1" });
+    runWithBotContext(bot, () => {
+      const intent = bot.orderIntents.getOrCreate({
+        kind: "place",
+        assetId: "1",
+        epoch: 1n,
+        slot: "ambiguous",
+        side: "buy",
+        price: 400_000,
+        size: 1_000_000,
+      });
+      bot.orderIntents.markAttempted(intent);
+      expect(handleOrderRejectionError(intent, error)).toBe(false);
+      expect(bot.orderIntents.getOutstanding()).toEqual([intent]);
+    });
   });
 });

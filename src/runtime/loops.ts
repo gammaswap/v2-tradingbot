@@ -49,7 +49,7 @@ import {
 import { Wallet, ZeroHash } from "ethers";
 import { markFairValueStale, refreshFairValueFromCachedOracle } from "./fairValue.js";
 import type { PendingOrder, AssetEpochCheckResult, BookSnapshot } from "../utils/types.js";
-import { TimeInForce } from "@gammaswap/v2-exchange-sdk";
+import { HttpResponseError, TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { makeQuoteSlot, planOrders } from "./orderPlanner.js";
 import { canTradeCurrentAsset, isCurrentEpochExpired, isEpochResolved } from "./tradingGuards.js";
 import {
@@ -67,7 +67,7 @@ import { RUNTIME_ORDER_INTENTS as ORDER_INTENTS } from "./context.js";
 import {
   handleCancelReplaceResponse,
   handleCancelResponse,
-  handleOrderExpiryError,
+  handleOrderRejectionError,
   handlePlaceOrderResponse,
 } from "./intentResponses.js";
 import { RUNTIME_QUOTE_COOLDOWNS as QUOTE_COOLDOWNS } from "./context.js";
@@ -653,6 +653,9 @@ export async function runQuoteMaintenance(
 
   await submitQuoteGroup(cancelReplaces, async (instr) => {
     const quoteSlot = instr.quoteSlot ?? makeQuoteSlot(instr.side, instr.price);
+    if (QUOTE_COOLDOWNS.isCoolingDown({ assetId: CFG.ASSET_ID, epoch: batchEpoch, quoteSlot })) {
+      return;
+    }
     const conflicts = ORDER_INTENTS.getOutstanding().some(
       (intent) =>
         intent.epoch === batchEpoch &&
@@ -727,13 +730,14 @@ export async function runQuoteMaintenance(
       });
     } catch (e: unknown) {
       if (handleLocalSkip(intent, e)) return;
-      if (!handleOrderExpiryError(intent, e)) {
+      if (!handleOrderRejectionError(intent, e)) {
         ORDER_INTENTS.markUnknown(intent);
       }
       logger.warn(
         `failed cancel replace cancelId: ${instr.cancelId}, price: ${instr.price}, ` +
           `size: ${instr.size}, side: ${instr.side}, error:`,
         errorMessage(e),
+        e instanceof HttpResponseError ? { status: e.status, response: e.data } : undefined,
       );
     } finally {
       finishIntentSubmission(intent);
@@ -847,12 +851,13 @@ export async function runQuoteMaintenance(
       logger.info("placed order", { price: instr.price, size: instr.size, side: instr.side });
     } catch (e: unknown) {
       if (handleLocalSkip(intent, e)) return;
-      if (!handleOrderExpiryError(intent, e)) {
+      if (!handleOrderRejectionError(intent, e)) {
         ORDER_INTENTS.markUnknown(intent);
       }
       logger.warn(
         `failed to place order price: ${instr.price}, size: ${instr.size}, side: ${instr.side}, error:`,
         errorMessage(e),
+        e instanceof HttpResponseError ? { status: e.status, response: e.data } : undefined,
       );
     } finally {
       finishIntentSubmission(intent);
@@ -1145,8 +1150,12 @@ export async function runAggression(wallet: Wallet) {
     applyBalanceSnapshot(STATE, balance);
   } catch (e: unknown) {
     if (handleLocalSkip(intent, e)) return;
-    if (!handleOrderExpiryError(intent, e)) ORDER_INTENTS.markUnknown(intent);
-    logger.warn("aggression error:", errorMessage(e));
+    if (!handleOrderRejectionError(intent, e)) ORDER_INTENTS.markUnknown(intent);
+    logger.warn(
+      "aggression error:",
+      errorMessage(e),
+      e instanceof HttpResponseError ? { status: e.status, response: e.data } : undefined,
+    );
   } finally {
     finishIntentSubmission(intent);
   }
