@@ -585,6 +585,92 @@ Each item in `buys` and `sells` is the per-order item from an `L2Level.orders` a
 
 ## Orders
 
+### GET /orders/status/:hash
+
+Looks up a submitted placement, cancellation, or cancel-replace operation. `hash`
+must be a 32-byte hexadecimal hash with a `0x` prefix. Hashes are normalized to
+lowercase. No signature is required for this read.
+
+Use the placement's `orderHash`, the cancellation request's `orderHash`, or the
+combined cancel-replace request's `orderHash`. A cancellation request hash differs
+from its target order hash. A cancel-replace request hash differs from both the
+original order hash and the replacement order hash.
+
+#### Response: 200
+
+```json
+{
+  "hash": "0xREQUEST_HASH",
+  "kind": "placement",
+  "processingStatus": "completed",
+  "outcome": "accepted",
+  "order": {
+    "hash": "0xORDER_HASH",
+    "status": "partially-filled",
+    "originalSize": "10000000",
+    "filledSize": "3000000",
+    "remainingSize": "7000000",
+    "cancelledSize": "0"
+  }
+}
+```
+
+| Field              | Meaning                                                                                                                                                                                                                              |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `hash`             | Submitted operation hash.                                                                                                                                                                                                            |
+| `kind`             | `placement`, `cancellation`, `cancel-replace`, or `null` when the operation cannot be identified.                                                                                                                                    |
+| `processingStatus` | `pending` means a receipt exists and processing is outstanding. `completed` means there is a definitive result, including rejection. `unknown` means the exchange cannot establish a definitive processing result.                   |
+| `outcome`          | `accepted` or `rejected` for placements; `cancelled` or `cancel-failed` for cancellations; `replaced`, `cancelled-replacement-rejected`, or `cancel-replace-failed` for cancel-replaces. `null` when no definitive outcome is known. |
+| `reason`           | Optional machine-readable reason for rejection or uncertainty.                                                                                                                                                                       |
+| `order`            | Latest order state for a placement.                                                                                                                                                                                                  |
+| `targetOrder`      | Latest target order state for a cancellation or cancel-replace.                                                                                                                                                                      |
+| `replacementOrder` | Latest replacement order state for a cancel-replace.                                                                                                                                                                                 |
+| `targetOrders`     | A completed cancel-all's affected orders. The zero target hash is not returned as an individual order.                                                                                                                               |
+
+Each nested order has a `hash`, `status`, and `originalSize`, `filledSize`,
+`remainingSize`, and `cancelledSize`. Sizes are decimal strings in base units, or
+`null` when unavailable. Order statuses are `open`, `partially-filled`, `filled`,
+`cancelled`, `expired`, `rejected`, and `unknown`. An optional order-level `reason`
+describes its closure. `filledSize` excludes quantities consumed by self-trade
+prevention (STP); those quantities count toward `cancelledSize`. Historical STP
+consumption from before the counter was introduced cannot be reconstructed.
+
+The operation outcome stays fixed once processing completes, while nested order
+states reflect subsequent fills and cancellations. For example, an accepted
+placement can later show a cancelled order with a nonzero `filledSize`. A
+cancel-replace can show a successfully cancelled target and a rejected replacement.
+
+#### Retention and recovery
+
+Active orders are read from LevelDB and remain discoverable after their operation
+receipt expires and across relayer restarts. Terminal order states and completed
+operation results are retained in Redis for 30 seconds. Pending receipts live
+until their processing deadline plus 30 seconds. A pending receipt past its
+deadline becomes `unknown` with reason `PROCESSING_TIMEOUT` when queried. Worker
+drops and unexpected errors can instead report `REQUEST_EXPIRED`,
+`DUPLICATE_REQUEST`, or `PROCESSING_FAILED`.
+
+After the relevant records expire, a missing order produces `unknown`; absence
+does not prove rejection, filling, or cancellation. Redis resets and rollbacks
+can shorten this recovery window. Rollback clears operation results, terminal
+records, and cached lookup replies; surviving active orders are recovered from
+LevelDB. A normal restart does not clear these Redis records or recreate acceptance
+events. HTTP responses use `Cache-Control: no-store`.
+
+Bots should query promptly when a submission's result is uncertain. For a
+cancellation, also inspect the target's state: an already filled or cancelled
+target is closed even if the cancellation request itself is unknown. After a
+longer outage, reconcile open orders, positions, and balances before deciding
+whether to submit another operation. `unknown` is not confirmation that a request
+never executed.
+
+#### Errors
+
+- `400 INVALID_ORDER_HASH`: the path parameter is not a 32-byte hexadecimal hash.
+- `503`: the exchange is paused, enqueueing or lookup failed, or the relayer timed
+  out. Dependency exceptions return `ORDER_STATUS_UNAVAILABLE`. These failures
+  are distinct from a successful HTTP 200 response with `processingStatus: "unknown"`.
+
 ### POST /orders
 
 Submits a signed order and waits for the relayer response.
