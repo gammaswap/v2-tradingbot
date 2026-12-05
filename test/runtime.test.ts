@@ -897,7 +897,7 @@ describe("active quote batches", () => {
       const submit = kind === "place" ? apiSendOrder : apiCancelReplaceOrder;
       let submitted = 0;
       submit.mockImplementation((_wallet, order, onPrepared) => {
-        onPrepared(`order-${order.replacementNonce ?? order.nonce}`);
+        onPrepared(`order-${order.replacementNonce ?? order.nonce}`, `request-${order.nonce}`);
         const response = responses[submitted++];
         if (submitted === count) allStarted.resolve();
         return response.promise;
@@ -917,7 +917,9 @@ describe("active quote batches", () => {
       expect(intents.every((intent) => intent.status === "attempted")).toBe(true);
       for (const intent of intents) {
         expect(intent.expectedOrderHash).toBe(`order-${intent.replacementNonce ?? intent.nonce}`);
-        expect(intent.requestHash).toBeNull();
+        expect(intent.requestHash).toBe(
+          kind === "place" ? intent.expectedOrderHash : `request-${intent.nonce}`,
+        );
       }
       expect(new Set(intents.map((intent) => intent.nonce)).size).toBe(count);
       setFairValue(600_000);
@@ -1143,7 +1145,13 @@ describe("active quote batches", () => {
       return { data: { status: "CANCELLED" } };
     });
     await runBatch();
-    expect(apiCancelOrder).toHaveBeenCalledWith(wallet, 4n, "old-2", expect.any(BigInt));
+    expect(apiCancelOrder).toHaveBeenCalledWith(
+      wallet,
+      4n,
+      "old-2",
+      expect.any(BigInt),
+      expect.any(Function),
+    );
     expect(botContext.state.pending.has("old-2")).toBe(false);
     expect(botContext.orderIntents.getOutstanding("cancel")).toEqual([]);
   });
@@ -1549,8 +1557,12 @@ describe("active quote batches", () => {
         });
 
       apiCancelOrder
-        .mockImplementationOnce(() => first.promise)
-        .mockImplementationOnce(() => {
+        .mockImplementationOnce((_wallet, _epoch, _hash, nonce, onPrepared) => {
+          onPrepared(`cancel-${nonce}`);
+          return first.promise;
+        })
+        .mockImplementationOnce((_wallet, _epoch, _hash, nonce, onPrepared) => {
+          onPrepared(`cancel-${nonce}`);
           bothStarted.resolve();
           return second.promise;
         });
@@ -1560,7 +1572,11 @@ describe("active quote batches", () => {
       // Both requests start while the first response is still pending.
       await bothStarted.promise;
       expect(apiCancelOrder.mock.calls).toEqual(
-        intents.map((intent, i) => [wallet, 4n, hashes[i], intent.nonce]),
+        intents.map((intent, i) => [wallet, 4n, hashes[i], intent.nonce, expect.any(Function)]),
+      );
+
+      expect(intents.map((intent) => intent.requestHash)).toEqual(
+        intents.map((intent) => `cancel-${intent.nonce}`),
       );
 
       second.resolve({ data: { status: "CANCELLED" } });
@@ -1703,7 +1719,13 @@ describe("order intent reconciliation", () => {
     const ready = await reconcileOrderIntents({ address: "0xwallet" } as never);
 
     expect(ready).toBe(true);
-    expect(apiCancelOrder).toHaveBeenCalledWith(expect.anything(), 4n, orderHash, intent.nonce);
+    expect(apiCancelOrder).toHaveBeenCalledWith(
+      expect.anything(),
+      4n,
+      orderHash,
+      intent.nonce,
+      expect.any(Function),
+    );
     expect(ORDER_INTENTS.getOutstanding("cancel")).not.toContainEqual(intent);
   });
 

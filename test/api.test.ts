@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Wallet, ZeroAddress } from "ethers";
+import { Wallet, ZeroAddress, ZeroHash } from "ethers";
 import { HttpTransportError, TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { CFG } from "../src/config/config.js";
 import { createBotContext, runWithBotContext } from "../src/runtime/context.js";
 import {
   apiCancelReplaceOrder,
+  apiCancelOrder,
   apiGetBalance,
+  apiGetOrderStatus,
   apiGetPending,
   apiGetPosition,
   apiSendOrder,
@@ -111,6 +113,60 @@ describe("SDK snapshot metadata", () => {
     bot.state.epoch = 7n;
     return bot;
   }
+
+  it.each(["pending", "unknown", "completed"] as const)(
+    "reads a %s operation status through the SDK",
+    async (processingStatus) => {
+      const hash = `0x${"AB".repeat(32)}`;
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            hash,
+            kind: "placement",
+            processingStatus,
+            outcome: processingStatus === "completed" ? "accepted" : null,
+            order: {
+              hash,
+              status: "partially-filled",
+              originalSize: "10000000",
+              filledSize: "3000000",
+              remainingSize: "7000000",
+              cancelledSize: "0",
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const result = await runWithBotContext(context(), () => apiGetOrderStatus(hash));
+      expect(result.hash).toBe(hash.toLowerCase());
+      expect(result.processingStatus).toBe(processingStatus);
+      expect(result.order?.filledSize).toBe(3_000_000n);
+      expect(fetchMock.mock.calls[0][0]).toBe(
+        `https://sdk-migration.invalid/api/orders/status/${hash.toLowerCase()}`,
+      );
+    },
+  );
+
+  it("rejects an order status for a different hash", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            hash: `0x${"22".repeat(32)}`,
+            kind: null,
+            processingStatus: "unknown",
+            outcome: null,
+          }),
+          { status: 200 },
+        ),
+      ),
+    );
+    await expect(
+      runWithBotContext(context(), () => apiGetOrderStatus(`0x${"11".repeat(32)}`)),
+    ).rejects.toThrow("Order status response has an unexpected hash");
+  });
 
   it.each([undefined, "0", "9007199254740993"])(
     "preserves position sequence and transaction IDs %s through SDK and bot normalization",
@@ -289,7 +345,10 @@ describe("pre-submission order hashes", () => {
 
     expect(events).toEqual(["prepared", "post"]);
     const result = await submission;
-    expect(onPrepared).toHaveBeenCalledExactlyOnceWith(result.request.replacementOrderHash);
+    expect(onPrepared).toHaveBeenCalledExactlyOnceWith(
+      result.request.replacementOrderHash,
+      result.request.orderHash,
+    );
     expect(result.request.replacementOrderHash).not.toBe(result.request.orderHash);
     expect(result.request.cancelReplace.nonce).toBe("123");
     expect(result.request.replacement.nonce).toBe("456");
@@ -301,6 +360,68 @@ describe("pre-submission order hashes", () => {
       "https://order-hashes.invalid/api/cancel-replace",
       expect.objectContaining({ method: "POST", body: JSON.stringify(result.request) }),
     );
+  });
+
+  it.each(cases)("matches the SDK's cancellation hash: $name", async (testCase) => {
+    const bot = context(testCase);
+    for (const target of [ZeroHash, `0x${"a".repeat(64)}`]) {
+      const events: string[] = [];
+      const onPrepared = vi.fn(() => events.push("prepared"));
+      const fetchMock = vi.fn(() => {
+        events.push("post");
+        return Promise.resolve(new Response('{"status":"CANCELLED"}', { status: 200 }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const submission = runWithBotContext(bot, () =>
+        apiCancelOrder(wallet, order.epoch, target, order.nonce, onPrepared),
+      );
+      expect(events).toEqual(["prepared", "post"]);
+      const result = await submission;
+      expect(onPrepared).toHaveBeenCalledExactlyOnceWith(result.request.orderHash);
+      expect(result.request.cancel.orderHash).toBe(target);
+      expect(result.request.cancel.nonce).toBe("123");
+    }
+  });
+
+  it("requires an explicit cancellation nonce when exposing its hash", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(
+      runWithBotContext(context(), () =>
+        apiCancelOrder(wallet, order.epoch, ZeroHash, undefined, vi.fn()),
+      ),
+    ).rejects.toThrow("An explicit nonce is required for the onPrepared callback");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("exposes the same replacement and command hashes after a transport failure", async () => {
+    const bot = context();
+    const onPrepared = vi.fn();
+    const input = {
+      ...order,
+      orderHash: `0x${"a".repeat(64)}`,
+      replacementNonce: 456n,
+      allOrNothing: true,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockRejectedValueOnce(new Error("connection lost"))
+        .mockResolvedValueOnce(new Response('{"status":"SUCCESS"}', { status: 200 })),
+    );
+    await expect(
+      runWithBotContext(bot, () => apiCancelReplaceOrder(wallet, input, onPrepared)),
+    ).rejects.toThrow(HttpTransportError);
+    expect(onPrepared).toHaveBeenCalledOnce();
+
+    const result = await runWithBotContext(bot, () =>
+      apiCancelReplaceOrder(wallet, input, onPrepared),
+    );
+    expect(onPrepared.mock.calls).toEqual([
+      [result.request.replacementOrderHash, result.request.orderHash],
+      [result.request.replacementOrderHash, result.request.orderHash],
+    ]);
   });
 
   it("keeps SDK nonce allocation available when no callback is supplied", async () => {

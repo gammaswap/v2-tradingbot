@@ -1,11 +1,15 @@
 import { isAddress, type Wallet, ZeroAddress, ZeroHash } from "ethers";
 import {
+  buildCancel,
+  buildCancelReplace,
   buildOrder,
   createExchangeClient,
   createInfoClient,
   getDefaultExchangeContracts,
   getExchangeDomain,
   hashFillOrderJS,
+  hashCancelOrderJS,
+  hashCancelReplaceOrderJS,
   OrderSide,
   parsePriceInput,
   parseSizeInput,
@@ -16,6 +20,7 @@ import {
   type FetchLike,
   type HttpResult,
   type PlaceOrderInput,
+  type OrderStatusResponse,
 } from "@gammaswap/v2-exchange-sdk";
 import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE, type Side } from "../runtime/context.js";
 import type {
@@ -317,6 +322,14 @@ export async function apiGetBalance(): Promise<ApiBalancesResponse> {
   return normalizeBalance(data);
 }
 
+export async function apiGetOrderStatus(hash: string): Promise<OrderStatusResponse> {
+  const { data } = await getInfoClient().getOrderStatus(hash);
+  if (data.hash !== hash.toLowerCase()) {
+    throw new Error("Order status response has an unexpected hash");
+  }
+  return data;
+}
+
 export async function apiGetPosition(epoch: bigint | number): Promise<ApiPositionResponse> {
   const data = unwrapData(
     await getInfoClient().getPosition({
@@ -364,14 +377,17 @@ export async function apiLastResolutionPrice(): Promise<ApiResolutionPriceRespon
   return normalizeResolutionPrice(data);
 }
 
+function signingDomain() {
+  const contracts =
+    getConfiguredContracts() ?? getDefaultExchangeContracts(CFG.CHAIN_ID.toString());
+  if (!contracts) throw new Error(`No exchange contracts configured for chain ${CFG.CHAIN_ID}`);
+  return getExchangeDomain(CFG.CHAIN_ID, contracts.exchange);
+}
+
 function calculateOrderHash(wallet: Wallet, input: PlaceOrderInput): string {
   if (input.nonce == null) {
     throw new Error("An explicit nonce is required for the onPrepared callback");
   }
-  const contracts =
-    getConfiguredContracts() ?? getDefaultExchangeContracts(CFG.CHAIN_ID.toString());
-  if (!contracts) throw new Error(`No exchange contracts configured for chain ${CFG.CHAIN_ID}`);
-
   const order = buildOrder({
     assetId: input.assetId,
     epoch: input.epoch,
@@ -385,7 +401,7 @@ function calculateOrderHash(wallet: Wallet, input: PlaceOrderInput): string {
     sender: wallet.address,
     approvalNonce: 0n,
   });
-  return hashFillOrderJS(order, getExchangeDomain(CFG.CHAIN_ID, contracts.exchange));
+  return hashFillOrderJS(order, signingDomain());
 }
 
 /** Calls onPrepared synchronously before submission; the callback requires an explicit nonce. */
@@ -424,6 +440,7 @@ export async function apiCancelOrder(
   epoch: bigint | number,
   orderHash: string,
   nonce?: bigint,
+  onPrepared?: (requestHash: string) => void,
 ) {
   const client = getExchangeClient(wallet);
   const input = {
@@ -432,6 +449,21 @@ export async function apiCancelOrder(
   };
 
   const nonceInput = nonce == null ? {} : { nonce };
+  if (onPrepared) {
+    if (nonce == null) {
+      throw new Error("An explicit nonce is required for the onPrepared callback");
+    }
+    const command = buildCancel({
+      ...input,
+      orderHash,
+      nonce,
+      signer: wallet.address,
+      signatureType: SignatureType.EOA,
+      sender: wallet.address,
+      approvalNonce: 0n,
+    });
+    onPrepared(hashCancelOrderJS(command, signingDomain()));
+  }
   const res =
     orderHash.toLowerCase() === ZeroHash.toLowerCase()
       ? await client.cancelAll({ ...input, ...nonceInput })
@@ -452,7 +484,7 @@ export async function apiClaim(wallet: Wallet, epoch: bigint | number) {
   return res;
 }
 
-/** Calls onPrepared before submission with the replacement order hash, not the command hash. */
+/** Supplies the replacement order hash and command hash before submission. */
 export async function apiCancelReplaceOrder(
   wallet: Wallet,
   input: {
@@ -466,7 +498,7 @@ export async function apiCancelReplaceOrder(
     nonce: bigint;
     replacementNonce: bigint;
   },
-  onPrepared?: (orderHash: string) => void,
+  onPrepared?: (replacementHash: string, requestHash: string) => void,
 ) {
   assertProtocolOrder(input.side, input.size, input.price);
   const client = getExchangeClient(wallet);
@@ -483,7 +515,23 @@ export async function apiCancelReplaceOrder(
     replacementNonce: input.replacementNonce,
   };
   if (onPrepared) {
-    onPrepared(calculateOrderHash(wallet, { ...orderInput, nonce: input.replacementNonce }));
+    const replacementHash = calculateOrderHash(wallet, {
+      ...orderInput,
+      nonce: input.replacementNonce,
+    });
+    const command = buildCancelReplace({
+      assetId: orderInput.assetId,
+      epoch: orderInput.epoch,
+      cancelOrderHash: input.orderHash,
+      replacementOrderHash: replacementHash,
+      allOrNothing: orderInput.allOrNothing,
+      nonce: input.nonce,
+      signer: wallet.address,
+      signatureType: SignatureType.EOA,
+      sender: wallet.address,
+      approvalNonce: 0n,
+    });
+    onPrepared(replacementHash, hashCancelReplaceOrderJS(command, signingDomain()));
   }
   const res = await client.cancelReplaceOrder(orderInput);
 

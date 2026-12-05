@@ -717,8 +717,9 @@ export async function runQuoteMaintenance(
           nonce: intent.nonce,
           replacementNonce: intent.replacementNonce!,
         },
-        (orderHash) => {
-          prepareFundedOrder(intent, orderHash, usingLocal);
+        (replacementHash, requestHash) => {
+          prepareFundedOrder(intent, replacementHash, usingLocal);
+          intent.requestHash = requestHash;
         },
       );
       handleCancelReplaceResponse(intent, response);
@@ -845,6 +846,7 @@ export async function runQuoteMaintenance(
         },
         (orderHash) => {
           prepareFundedOrder(intent, orderHash, usingLocal);
+          intent.requestHash = orderHash;
         },
       );
       handlePlaceOrderResponse(intent, response);
@@ -925,6 +927,9 @@ export async function reconcileOrderIntents(
         intent.epoch,
         intent.targetOrderHash,
         intent.nonce,
+        (requestHash) => {
+          intent.requestHash = requestHash;
+        },
       );
       handleCancelResponse(intent, response);
       logger.info("cancellation submitted", {
@@ -1135,6 +1140,7 @@ export async function runAggression(wallet: Wallet) {
       },
       (orderHash) => {
         prepareFundedOrder(intent, orderHash, usingLocal);
+        intent.requestHash = orderHash;
       },
     );
     handlePlaceOrderResponse(intent, resp);
