@@ -310,6 +310,22 @@ export async function refreshPrivateState(
   wallet: Wallet,
   stream?: PrivateStream,
 ): Promise<bigint | null> {
+  return measureAsync(
+    logger,
+    "private-state-refresh",
+    {
+      assetId: CFG.ASSET_ID,
+      epoch: STATE.epoch.toString(),
+    },
+    () => refreshPrivateStateImpl(wallet, stream),
+    (baseline) => ({ snapshotApplied: baseline != null }),
+  );
+}
+
+async function refreshPrivateStateImpl(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<bigint | null> {
   const epoch = STATE.epoch;
   logger.info(
     "=============refreshPrivateState:start",
@@ -1144,7 +1160,13 @@ export async function reconcileOrderIntents(
       });
     } catch (error) {
       ORDER_INTENTS.markUnknown(intent);
-      logger.warn(`failed to cancel id: ${intent.targetOrderHash}, error:`, errorMessage(error));
+      logger.warn(
+        `failed to cancel id: ${intent.targetOrderHash}, error:`,
+        errorMessage(error),
+        error instanceof HttpResponseError
+          ? { status: error.status, response: error.data }
+          : undefined,
+      );
     }
   });
 

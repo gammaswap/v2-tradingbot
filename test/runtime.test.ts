@@ -119,6 +119,118 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("private refresh timing", () => {
+  it.each(["applied", "network-error", "stale-position", "rollover"])(
+    "records the full refresh duration and snapshot outcome: %s",
+    async (outcome) => {
+      const bot = createBotContext({ ASSET_ID: "123" });
+      bot.state.epoch = 4n;
+      if (outcome === "stale-position") bot.state.inventorySeq = { epoch: 4n, seqId: 11n };
+      const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined);
+      vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
+      let elapsed = 0;
+      vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+      const balance = { balance: 100_000_000n, pending: 0n, txId: 1n };
+      let resolve!: (value: typeof balance) => void;
+      let reject!: (reason: Error) => void;
+      apiGetBalance.mockReturnValue(
+        new Promise<typeof balance>((done, fail) => {
+          resolve = done;
+          reject = fail;
+        }),
+      );
+      apiGetPending.mockResolvedValue({
+        assetId: 123n,
+        epoch: 4n,
+        seqId: 10n,
+        buys: [],
+        sells: [],
+      });
+      apiGetPosition.mockResolvedValue({
+        assetId: 123n,
+        epoch: 4n,
+        bookSeqId: 10n,
+        txId: 1n,
+        size: 5_000_000n,
+        side: false,
+      });
+      const refresh = runWithBotContext(bot, () =>
+        refreshPrivateState({ address: "account" } as never),
+      );
+      expect(debug).not.toHaveBeenCalledWith(
+        "operation finished",
+        expect.objectContaining({
+          operation: "private-state-refresh",
+        }),
+      );
+      elapsed = 350;
+      if (outcome === "rollover") bot.state.epoch = 5n;
+      if (outcome === "network-error") reject(new Error("network"));
+      else resolve(balance);
+      await expect(refresh).resolves.toBe(outcome === "applied" ? 10n : null);
+      expect(debug).toHaveBeenCalledWith(
+        "operation finished",
+        expect.objectContaining({
+          operation: "private-state-refresh",
+          assetId: "123",
+          epoch: "4",
+          durationMs: 350,
+          outcome: "returned",
+          snapshotApplied: outcome === "applied",
+        }),
+      );
+      if (outcome === "applied") expect(bot.state.invBase).toBe(5_000_000);
+    },
+  );
+});
+
+describe("cancellation rejection logging", () => {
+  it.each([
+    new HttpResponseError(400, "Bad Request", { error: "INVALID_ORDER" }),
+    new Error("network"),
+  ])("logs available structured details without changing recovery: %s", async (error) => {
+    const bot = createBotContext({ ASSET_ID: "123" });
+    bot.state.epoch = 4n;
+    bot.state.pending.set("target", {
+      id: "target",
+      epoch: 4n,
+      side: "buy",
+      price: 400_000,
+      size: 1_000_000,
+      time: 0,
+    });
+    const intent = bot.orderIntents.getOrCreate({
+      kind: "cancel",
+      assetId: "123",
+      epoch: 4n,
+      slot: "target",
+      targetOrderHash: "target",
+    });
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
+    apiCancelOrder.mockRejectedValue(error);
+    await expect(
+      runWithBotContext(bot, () =>
+        reconcileOrderIntents({} as never, {
+          seqId: 1n,
+          disconnected: false,
+          requiredSnapshotSeq: 0n,
+          buffered: [],
+        }),
+      ),
+    ).resolves.toBe(false);
+    expect(warn).toHaveBeenCalledWith(
+      "failed to cancel id: target, error:",
+      error.message,
+      error instanceof HttpResponseError
+        ? { status: 400, response: { error: "INVALID_ORDER" } }
+        : undefined,
+    );
+    expect(intent.status).toBe("unknown");
+    expect(bot.state.pending.has("target")).toBe(true);
+    expect(bot.orderIntents.getOutstanding()).toEqual([intent]);
+  });
+});
+
 describe("asset epoch lifecycle", () => {
   it.each([false, true])(
     "preserves oracle freshness across an epoch change with stale=%s",
