@@ -81,6 +81,32 @@ it("retries a failed sweep without requiring another oracle update", async () =>
   });
 });
 
+it("allows verification after cancel-all returns CANCEL_FAILED", async () => {
+  const bot = context();
+
+  await runWithBotContext(bot, async () => {
+    cancel.mockReset().mockResolvedValue({
+      data: { status: "CANCEL_FAILED" },
+    });
+    const protection = new SharpMoveProtection(wallet);
+
+    try {
+      protection.onFairValue(530_000);
+      const pause = bot.state.sharpMovePause!;
+
+      await vi.waitFor(() => {
+        expect(pause.sweepInFlight).toBe(false);
+      });
+
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(pause.needsSweep).toBe(false);
+      expect(bot.state.sharpMovePause).toBe(pause);
+    } finally {
+      await protection.stop();
+    }
+  });
+});
+
 it("sweeps a late own order replayed after the initial cancel-all", async () => {
   const bot = context();
   bot.config.ASSET_ID = "1";

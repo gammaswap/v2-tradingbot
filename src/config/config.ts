@@ -384,7 +384,7 @@ function buildConfig() {
     // the book is older than this threshold, it is considered stale and the
     // bot pauses quoting until a fresh usable book update arrives.
     BOOK_STALE_MS: envNum("BOOK_STALE_MS", 45000),
-    PRIVATE_REFRESH_MS: envNum("PRIVATE_REFRESH_MS", 15_000),
+    PRIVATE_REFRESH_MS: envNum("PRIVATE_REFRESH_MS", 5_000),
 
     // ===============Fair Value Parameters===============
     ORACLE_FEED_WS_URL: envStr("ORACLE_FEED_WS_URL", "wss://oracle-api.gammaswap.com/ws/"),
@@ -581,7 +581,7 @@ function buildConfig() {
     LADDER_PRICE_MODEL: envNum("LADDER_PRICE_MODEL", 1),
     QUOTE_REPRICE_TICKS: envNum("QUOTE_REPRICE_TICKS", 10),
     QUOTE_RESIZE_UNITS: envNum("QUOTE_RESIZE_UNITS", 11),
-    QUOTE_SHARP_MOVE_TICKS: envNum("QUOTE_SHARP_MOVE_TICKS", 30),
+    QUOTE_SHARP_MOVE_TICKS: envNum("QUOTE_SHARP_MOVE_TICKS", 500),
     QUOTE_RESUME_QUIET_MS: envNum("QUOTE_RESUME_QUIET_MS", 1_000),
     // Base interval, in milliseconds, between passive quote-maintenance
     // passes.

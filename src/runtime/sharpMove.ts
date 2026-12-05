@@ -105,7 +105,8 @@ export class SharpMoveProtection {
         );
         const status =
           data && typeof data === "object" && "status" in data ? data.status : undefined;
-        if (status !== "CANCELLED") {
+        // Both responses allow reconciliation to check whether any orders remain.
+        if (status !== "CANCELLED" && status !== "CANCEL_FAILED") {
           throw new Error(`cancel-all returned ${status ?? "no status"}`);
         }
       } catch (error) {
