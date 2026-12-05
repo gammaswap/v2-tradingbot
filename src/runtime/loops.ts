@@ -42,6 +42,7 @@ import {
   canAggressBuy,
   canAggressSell,
   capOrderSizeByMargin,
+  availableCollateral,
   calculateCurrentRiskAversion,
   calculateBidAndAsk,
   calculateInventorySkew,
@@ -503,6 +504,66 @@ function prepareFundedOrder(intent: TrackedOrderIntent, hash: string, usingLocal
   if (usingLocal) publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding());
 }
 
+function canContinueWhileCancelling(usingLocal: boolean, stream?: PrivateStream): boolean {
+  return (
+    usingLocal &&
+    stream != null &&
+    streamReady(stream) &&
+    STATE.balanceTracking.verified &&
+    STATE.balanceTracking.requiredTxId === 0n &&
+    Array.from(STATE.settlingEpochs.values()).every((epoch) => epoch.streamSeq != null) &&
+    !ORDER_INTENTS.getOutstanding().some(
+      (intent) =>
+        intent.assetId === CFG.ASSET_ID &&
+        intent.epoch === STATE.epoch &&
+        intent.status === "unknown",
+    ) &&
+    publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding())
+  );
+}
+
+function canPlaceWhileCancelling(intent: TrackedOrderIntent): boolean {
+  if (intent.kind !== "place" || !STATE.asset) return false;
+
+  const orders = new Map(STATE.pending);
+  for (const [id, tracked] of STATE.ownOrders.orders) {
+    if (tracked.order.epoch === STATE.epoch && tracked.status === "submitted") {
+      orders.set(id, tracked.order);
+    }
+  }
+
+  if (
+    Array.from(orders.values()).some(
+      (order) => order.side === intent.side && order.price === intent.price,
+    )
+  ) {
+    return false;
+  }
+  if (
+    ORDER_INTENTS.getOutstanding().some(
+      (other) =>
+        other !== intent &&
+        other.assetId === intent.assetId &&
+        other.epoch === intent.epoch &&
+        other.kind !== "cancel" &&
+        other.slot === intent.slot,
+    )
+  ) {
+    return false;
+  }
+
+  const { bidSize, askSize } = calculateTotalSizes(STATE.asset);
+  const allowedSize = intent.side === "buy" ? bidSize : askSize;
+  let committedSize = 0n;
+  for (const order of orders.values()) {
+    if (order.side === intent.side) committedSize += BigInt(order.size);
+  }
+  return (
+    committedSize + BigInt(intent.size) <= BigInt(allowedSize) &&
+    additionalMargin(intent) <= BigInt(Math.floor(availableCollateral()))
+  );
+}
+
 function handleLocalSkip(intent: TrackedOrderIntent, error: unknown): boolean {
   if (!(error instanceof LocalSubmissionSkipped)) return false;
   if (intent.expectedOrderHash) ORDER_INTENTS.markUnknown(intent);
@@ -775,11 +836,10 @@ export async function runQuoteMaintenance(
   const afterCancellations = checkBatch();
   if (afterCancellations !== "current") return afterCancellations;
 
-  if (
-    !cancellationsReady ||
-    cancels.some((id) => replacingTargets.has(id) && STATE.pending.has(id))
-  ) {
-    logger.warn("quote maintenance paused: unresolved cancellations remain");
+  const cancellationsBlocking =
+    !cancellationsReady || cancels.some((id) => replacingTargets.has(id) && STATE.pending.has(id));
+  if (cancellationsBlocking && !canContinueWhileCancelling(usingLocal, stream)) {
+    logger.warn("quote maintenance paused: unresolved cancellations require verified state");
     return;
   }
 
@@ -849,6 +909,16 @@ export async function runQuoteMaintenance(
           nonce: intent.nonce,
         },
         (orderHash) => {
+          if (
+            cancellationsBlocking &&
+            (checkBatch() !== "current" ||
+              !canContinueWhileCancelling(usingLocal, stream) ||
+              !canPlaceWhileCancelling(intent))
+          ) {
+            throw new LocalSubmissionSkipped(
+              "quote conflicts with pending cancellations or exceeds available capacity",
+            );
+          }
           prepareFundedOrder(intent, orderHash, usingLocal);
           intent.requestHash = orderHash;
         },

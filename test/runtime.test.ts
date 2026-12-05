@@ -802,6 +802,142 @@ describe("active quote batches", () => {
     apiCancelReplaceOrder.mockResolvedValue(replaced);
   });
 
+  describe("placements alongside pending cancellations", () => {
+    function setup(balance = 1_000_000_000n, price = 300_000) {
+      const state = botContext.state;
+      state.ownOrders.epoch = 4n;
+      state.inventorySeq = { epoch: 4n, seqId: 1n };
+      addPendingBuy("cancelling", price, 50_000_000);
+      Object.assign(state.balanceTracking, {
+        verified: true,
+        snapshotUsable: true,
+        snapshot: { txId: 1n, balance },
+      });
+      const cancellation = botContext.orderIntents.getOrCreate({
+        kind: "cancel",
+        assetId: "123",
+        epoch: 4n,
+        slot: "cancelling",
+        targetOrderHash: "cancelling",
+      });
+      botContext.orderIntents.markAccepted(cancellation);
+      const sent: { side: string; size: number; price: number }[] = [];
+      apiSendOrder.mockImplementation(async (_wallet, order, prepared) => {
+        const hash = `${order.side}-${order.price}`;
+        prepared(hash);
+        sent.push(order);
+        return { request: { orderHash: hash }, data: { status: "ACCEPTED" } };
+      });
+      return { state, cancellation, sent };
+    }
+
+    it("places independent asks while reserving the cancelling bid and its full size", async () => {
+      const { state, cancellation, sent } = setup();
+      await runBatch();
+      expect(sent).toHaveLength(2);
+      expect(sent.every((order) => order.side === "sell")).toBe(true);
+      expect(state.pending.get("cancelling")?.size).toBe(50_000_000);
+      expect(cancellation.status).toBe("accepted");
+      const { orderReservations } = await import("../src/runtime/accountBalance.js");
+      const reservations = orderReservations(state, botContext.orderIntents.getOutstanding());
+      expect(reservations.confirmed).toBe(15_000_000n);
+      expect(reservations.submitted).toBeGreaterThan(0n);
+      expect(BigInt(state.baseBal)).toBe(
+        1_000_000_000n - reservations.confirmed - reservations.submitted,
+      );
+      expect(apiCancelOrder).not.toHaveBeenCalled();
+    });
+
+    it("counts earlier submitted asks so concurrent candidates cannot exceed the side budget", async () => {
+      const { sent } = setup();
+      const { prepareOwnOrder } = await import("../src/runtime/ownOrders.js");
+      runWithBotContext(botContext, () => {
+        const submitted = botContext.orderIntents.getOrCreate({
+          kind: "place",
+          assetId: "123",
+          epoch: 4n,
+          slot: "existing-ask",
+          side: "sell",
+          price: 800_000,
+          size: 10_000_000,
+        });
+        prepareOwnOrder(submitted, "existing-ask");
+      });
+      await runBatch();
+      expect(sent).toHaveLength(1);
+      expect(sent[0].side).toBe("sell");
+    });
+
+    it("does not spend cancelling collateral or reuse collateral between concurrent candidates", async () => {
+      const { state, sent } = setup(30_000_000n, 400_000);
+      botContext.config.MAX_CONTRACT_EXPOSURE_PCT = 100;
+      await runBatch();
+      expect(sent).toHaveLength(1);
+      expect(sent[0].side).toBe("sell");
+      expect(state.baseBal).toBeGreaterThanOrEqual(0);
+      const { orderReservations } = await import("../src/runtime/accountBalance.js");
+      const reservations = orderReservations(state, botContext.orderIntents.getOutstanding());
+      expect(reservations.confirmed).toBe(20_000_000n);
+      expect(reservations.confirmed + reservations.submitted).toBeLessThanOrEqual(30_000_000n);
+    });
+
+    it.each(["unverified", "unknown", "no-stream"])(
+      "keeps the blanket block with %s state",
+      async (condition) => {
+        const { state, cancellation, sent } = setup();
+        if (condition === "unverified") state.balanceTracking.verified = false;
+        if (condition === "unknown") cancellation.status = "unknown";
+        await runWithBotContext(botContext, () =>
+          runQuoteMaintenance(wallet, condition === "no-stream" ? undefined : liveStream()),
+        );
+        expect(sent).toEqual([]);
+        expect(apiSendOrder).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["duplicate", "unverified", "unknown"])(
+      "checks again immediately before POST when state becomes %s",
+      async (condition) => {
+        const { state, sent } = setup();
+        const submit = apiSendOrder.getMockImplementation()!;
+        let changed = false;
+        apiSendOrder.mockImplementation(async (wallet, order, prepared) => {
+          if (!changed && order.side === "sell") {
+            changed = true;
+            if (condition === "duplicate")
+              state.pending.set("racing-order", {
+                id: "racing-order",
+                epoch: 4n,
+                side: order.side,
+                price: order.price,
+                size: order.size,
+                time: Date.now(),
+              });
+            if (condition === "unverified") state.balanceTracking.verified = false;
+            if (condition === "unknown") {
+              const intent = botContext.orderIntents.getOrCreate({
+                kind: "cancel",
+                assetId: "123",
+                epoch: 4n,
+                slot: "unknown",
+                targetOrderHash: "other",
+              });
+              botContext.orderIntents.markUnknown(intent, "unknown-request");
+            }
+          }
+          return submit(wallet, order, prepared);
+        });
+        await runBatch();
+        expect(sent).toHaveLength(condition === "duplicate" ? 1 : 0);
+        expect(
+          botContext.orderIntents
+            .getOutstanding("place")
+            .every((intent) => intent.expectedOrderHash != null),
+        ).toBe(true);
+      },
+    );
+  });
+
   it("verifies a stable reservation, skips a racing cancellation, and requires a clean check after a mismatch", async () => {
     const { applyOwnOrderUpdate } = await import("../src/runtime/ownOrders.js");
     await runWithBotContext(botContext, async () => {
