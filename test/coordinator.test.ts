@@ -22,6 +22,7 @@ const refreshAccountBalance = vi.fn();
 const refreshPrivateState = vi.fn().mockResolvedValue(undefined);
 const runAggression = vi.fn().mockResolvedValue(undefined);
 const reconcileSettlingEpochs = vi.fn();
+const recoverUnknownOrderIntents = vi.fn();
 const runAssetEpochCheck = vi.fn();
 const runQuoteMaintenance = vi.fn().mockResolvedValue(undefined);
 const cancelQuotesWhileStale = vi.fn().mockResolvedValue(undefined);
@@ -34,6 +35,7 @@ vi.mock("../src/runtime/loops.js", () => ({
   runAggression,
   runAssetEpochCheck,
   reconcileSettlingEpochs,
+  recoverUnknownOrderIntents,
   runQuoteMaintenance,
 }));
 
@@ -42,6 +44,7 @@ const { resyncBook, runMarketDataLoop, recoverPrivateStream } =
   await import("../src/runtime/marketData.js");
 const { STATE } = await import("../src/runtime/state.js");
 const { RUNTIME_CFG } = await import("../src/runtime/context.js");
+const { ORDER_INTENTS } = await import("../src/runtime/orderIntent.js");
 
 function asset(isResolved = false): Asset {
   return {
@@ -80,6 +83,8 @@ beforeEach(() => {
     return true;
   });
   refreshPrivateState.mockClear();
+  recoverUnknownOrderIntents.mockReset().mockResolvedValue(false);
+  for (const intent of ORDER_INTENTS.getOutstanding()) ORDER_INTENTS.markUnfulfillable(intent);
   runAggression.mockClear();
   runAssetEpochCheck.mockResolvedValue({ changed: false, resolved: false });
   runQuoteMaintenance.mockClear();
@@ -133,6 +138,185 @@ function context() {
 }
 
 describe("coordinator step", () => {
+  function stepNow(ctx: ReturnType<typeof context>) {
+    ctx.queue.publish({ type: "oracle-state-changed" });
+    return runCoordinatorStep(ctx);
+  }
+
+  function unknownRequest(kind: "place" | "cancel" | "cancel-replace" = "cancel-replace") {
+    const intent = ORDER_INTENTS.getOrCreate({
+      kind,
+      assetId: "1",
+      epoch: 1n,
+      slot: "old-bid",
+      targetOrderHash: "old",
+      side: "buy",
+      price: 300_000,
+      size: 10,
+    });
+    ORDER_INTENTS.markAttempted(intent);
+    ORDER_INTENTS.markUnknown(intent, "request");
+    return intent;
+  }
+
+  function saveReceipt(intent: ReturnType<typeof unknownRequest>) {
+    intent.recoveryStatus = {
+      hash: "request",
+      kind:
+        intent.kind === "place"
+          ? "placement"
+          : intent.kind === "cancel"
+            ? "cancellation"
+            : intent.kind,
+      processingStatus: "completed",
+      outcome:
+        intent.kind === "place"
+          ? "rejected"
+          : intent.kind === "cancel"
+            ? "cancelled"
+            : "cancel-replace-failed",
+    };
+  }
+
+  it.each(["place", "cancel", "cancel-replace"] as const)(
+    "wakes at the unknown %s recovery deadline, refreshes, and requotes immediately",
+    async (kind) => {
+      const ctx = context();
+      ctx.nextQuote = Date.now() + 60_000;
+      const intent = unknownRequest(kind);
+      recoverUnknownOrderIntents.mockImplementationOnce(async () => {
+        saveReceipt(intent);
+        return true;
+      });
+      refreshPrivateState.mockImplementationOnce(async () => {
+        expect(intent.recoveryStatus).not.toBeNull();
+        expect(runQuoteMaintenance).not.toHaveBeenCalled();
+        ORDER_INTENTS.markCompleted(intent);
+        return 10n;
+      });
+
+      const task = runCoordinatorStep(ctx);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(recoverUnknownOrderIntents).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await task;
+
+      expect(recoverUnknownOrderIntents).toHaveBeenCalledOnce();
+      expect(refreshPrivateState).toHaveBeenCalledOnce();
+      expect(refreshAccountBalance).not.toHaveBeenCalled();
+      expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("holds quoting for uncertain results and checks again on the recovery deadline", async () => {
+    const ctx = context();
+    const intent = unknownRequest();
+    recoverUnknownOrderIntents.mockImplementation(async () => {
+      intent.nextRecoveryAt = Date.now() + 1_000;
+      return false;
+    });
+    await stepNow(ctx);
+    expect(recoverUnknownOrderIntents).not.toHaveBeenCalled();
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+
+    const task = runCoordinatorStep(ctx);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await task;
+    expect(recoverUnknownOrderIntents).toHaveBeenCalledOnce();
+    expect(refreshPrivateState).not.toHaveBeenCalled();
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+
+    ctx.queue.publish({ type: "oracle-state-changed" });
+    await runCoordinatorStep(ctx);
+    expect(recoverUnknownOrderIntents).toHaveBeenCalledOnce();
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+  });
+
+  it.each(["failure", "conflict"])(
+    "retries a saved result after a snapshot %s without refreshing on every event",
+    async (failure) => {
+      const ctx = context();
+      const intent = unknownRequest();
+      saveReceipt(intent);
+      intent.nextRecoveryAt = Date.now();
+      refreshPrivateState.mockResolvedValueOnce(failure === "failure" ? null : 10n);
+      await stepNow(ctx);
+      expect(refreshPrivateState).toHaveBeenCalledOnce();
+      expect(runQuoteMaintenance).not.toHaveBeenCalled();
+      expect(intent.nextRecoveryAt).toBe(Date.now() + 1_000);
+
+      ctx.queue.publish({ type: "oracle-state-changed" });
+      await runCoordinatorStep(ctx);
+      expect(refreshPrivateState).toHaveBeenCalledOnce();
+
+      refreshPrivateState.mockImplementationOnce(async () => {
+        ORDER_INTENTS.markCompleted(intent);
+        return 10n;
+      });
+      const retry = runCoordinatorStep(ctx);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await retry;
+      expect(refreshPrivateState).toHaveBeenCalledTimes(2);
+      expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("coalesces recovered requests, a fill, and scheduled reconciliation into one refresh", async () => {
+    const ctx = context();
+    const placement = unknownRequest("place");
+    const cancellation = unknownRequest("cancel");
+    placement.nextRecoveryAt = cancellation.nextRecoveryAt = Date.now();
+    ctx.nextPrivateRefresh = 0;
+    ctx.queue.publish({ type: "own-order-changed", epoch: 1n, trade: true });
+    recoverUnknownOrderIntents.mockImplementationOnce(async () => {
+      saveReceipt(placement);
+      saveReceipt(cancellation);
+      return true;
+    });
+    refreshPrivateState.mockImplementationOnce(async () => {
+      ORDER_INTENTS.markCompleted(placement);
+      ORDER_INTENTS.markCompleted(cancellation);
+      return 10n;
+    });
+    await runCoordinatorStep(ctx);
+    expect(recoverUnknownOrderIntents).toHaveBeenCalledOnce();
+    expect(refreshPrivateState).toHaveBeenCalledOnce();
+    expect(refreshAccountBalance).not.toHaveBeenCalled();
+    expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+  });
+
+  it("keeps expiry and stale-price cancellations available during recovery", async () => {
+    const ctx = context();
+    unknownRequest();
+    await stepNow(ctx);
+    expect(cancelQuotesWhileStale).toHaveBeenCalledOnce();
+    STATE.expiredEpoch = 1n;
+    ctx.queue.wake();
+    ctx.queue.publish({ type: "oracle-state-changed" });
+    await runCoordinatorStep(ctx);
+    expect(cancelQuotesForExpiredEpoch).toHaveBeenCalledOnce();
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+  });
+
+  it("does not let an unknown request from an older epoch block current quotes", async () => {
+    const ctx = context();
+    const old = unknownRequest();
+    old.epoch = 0n;
+    old.nextRecoveryAt = 0;
+    await stepNow(ctx);
+    expect(recoverUnknownOrderIntents).not.toHaveBeenCalled();
+    expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+  });
+
+  it("holds taker submissions while a current request is unknown", async () => {
+    const ctx = context();
+    RUNTIME_CFG.IS_TAKER = true;
+    ctx.nextAggression = 0;
+    unknownRequest("place");
+    await stepNow(ctx);
+    expect(runAggression).not.toHaveBeenCalled();
+  });
+
   it.each(["quotes", "account"] as const)(
     "keeps updating the book while %s work is pending",
     async (stage) => {

@@ -11,6 +11,7 @@ import {
   cancelQuotesForExpiredEpoch,
   cancelQuotesWhileStale,
   reconcileSettlingEpochs,
+  recoverUnknownOrderIntents,
   refreshAccountBalance,
   refreshPrivateState,
   runAggression,
@@ -196,6 +197,29 @@ function finishPauseVerification(context: CoordinatorStepContext, pause: SharpMo
   context.nextQuote = 0;
 }
 
+function unknownOrderIntents() {
+  return INTENTS.getOutstanding().filter(
+    (intent) =>
+      intent.status === "unknown" &&
+      intent.assetId === CFG.ASSET_ID &&
+      intent.epoch === STATE.epoch,
+  );
+}
+
+function recoveryDeadline(context: CoordinatorStepContext): number {
+  if (context.privateStream.disconnected || context.localBook.closed) return Infinity;
+  return Math.min(
+    ...unknownOrderIntents()
+      .filter(
+        (intent) =>
+          intent.recoveryStatus ||
+          intent.requestHash ||
+          (intent.kind === "place" && intent.expectedOrderHash),
+      )
+      .map((intent) => intent.nextRecoveryAt),
+  );
+}
+
 export async function runCoordinatorStep(context: CoordinatorStepContext): Promise<void> {
   const { queue, localBook, wallet } = context;
   const nextTradingAction = CFG.IS_TAKER ? context.nextAggression : context.nextQuote;
@@ -206,6 +230,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     nextTradingAction,
     nextRefresh,
     verificationDeadline(context),
+    recoveryDeadline(context),
   );
   await queue.wait(Math.max(0, nextAction - nowMs()));
 
@@ -278,6 +303,12 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     context.nextEpochCheck = nowMs() + EPOCH_CHECK_MS;
   }
 
+  const wasRecovering = unknownOrderIntents().length > 0;
+  const recoveryDue = nowMs() >= recoveryDeadline(context);
+  if (recoveryDue) await recoverUnknownOrderIntents();
+  const recoveryRefreshDue =
+    recoveryDue && unknownOrderIntents().some((intent) => intent.recoveryStatus != null);
+
   const publishVerifiedBalance = () =>
     !localBook.closed &&
     !localBook.needsResync &&
@@ -306,6 +337,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   const quietUntil = pause?.quietUntil;
   const bookVersion = localBook.resyncVersion;
   const fullRefreshDue =
+    recoveryRefreshDue ||
     verify ||
     epochNeedsRefresh ||
     (!context.privateStream.disconnected &&
@@ -316,6 +348,10 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
 
   if (fullRefreshDue) {
     const refreshed = await refreshCoordinatorState(context);
+    // Keep a saved receipt across failed or conflicting snapshots without refreshing on every event.
+    for (const intent of unknownOrderIntents()) {
+      if (intent.recoveryStatus) intent.nextRecoveryAt = nowMs() + EPOCH_CHECK_MS;
+    }
     if (context.balanceRefreshPending) context.balanceRefreshPending = !refreshed;
     if (
       pause &&
@@ -360,6 +396,8 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     context.nextPrivateRefresh = Math.min(context.nextPrivateRefresh, nowMs() + EPOCH_CHECK_MS);
   }
   if (wasWaitingForBalance && !context.balanceRefreshPending) actions.quoteUpdateDue = true;
+  const recoveryPending = unknownOrderIntents().length > 0;
+  if (wasRecovering && !recoveryPending) actions.quoteUpdateDue = true;
 
   context.bookReady =
     bookReady && !localBook.needsResync && !localBook.closed && STATE.book?.epoch === STATE.epoch;
@@ -367,6 +405,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     !newerEpochObserved(context.privateStream) &&
     (CFG.IS_TAKER || STATE.sharpMovePause?.epoch !== STATE.epoch) &&
     !context.balanceRefreshPending &&
+    !recoveryPending &&
     !context.signal?.aborted &&
     context.bookReady &&
     context.privateStream.seqId != null &&

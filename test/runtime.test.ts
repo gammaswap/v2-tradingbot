@@ -1990,6 +1990,52 @@ describe("recovered request reconciliation", () => {
     expect(intent.status).toBe("unknown");
   });
 
+  it("recovers an ambiguous replacement through the coordinator and retries a failed refresh", async () => {
+    const { bot, intent, receipt } = await setup("cancel-replace", "cancel-replace-failed", [
+      "old",
+    ]);
+    bot.config.IS_TAKER = true;
+    intent.recoveryStatus = null;
+    apiGetOrderStatus.mockResolvedValue(receipt);
+    apiGetBalance.mockRejectedValueOnce(new Error("network"));
+    const localBook = createLocalOrderBookState(123n);
+    bot.state.book = { assetId: 123n, epoch: 4n, seqId: 10n, ts: 1n, bids: [], asks: [] };
+    installBookSnapshot(localBook, bot.state.book);
+    const ctx = {
+      wallet: { address: "account" } as never,
+      queue: new RuntimeEventQueue(),
+      localBook,
+      privateStream: { seqId: 10n, disconnected: false, requiredSnapshotSeq: 0n, buffered: [] },
+      nextEpochCheck: Date.now() + 60_000,
+      epochRefreshRequested: false,
+      nextPrivateRefresh: Date.now() + 60_000,
+      balanceRefreshPending: false,
+      nextQuote: Date.now() + 60_000,
+      nextAggression: Date.now() + 60_000,
+      bookReady: true,
+      assetReady: true,
+    };
+    const first = runWithBotContext(bot, () => runCoordinatorStep(ctx));
+    await vi.advanceTimersByTimeAsync(1_000);
+    await first;
+    expect(intent.status).toBe("unknown");
+    expect(intent.recoveryStatus).toBe(receipt);
+    expect(apiGetOrderStatus).toHaveBeenCalledExactlyOnceWith("request");
+
+    const retry = runWithBotContext(bot, () => runCoordinatorStep(ctx));
+    await vi.advanceTimersByTimeAsync(1_000);
+    await retry;
+    expect(intent.status).toBe("completed");
+    expect(intent.outcome).toBe("replacement-failed");
+    expect(bot.orderIntents.getOutstanding()).toEqual([]);
+    expect(bot.state.pending.has("old")).toBe(true);
+    expect(bot.state.ownOrders.orders.has("new")).toBe(false);
+    expect(apiGetOrderStatus).toHaveBeenCalledOnce();
+    expect(apiGetPending).toHaveBeenCalledTimes(2);
+    expect(apiCancelReplaceOrder).not.toHaveBeenCalled();
+    expect(apiSendOrder).not.toHaveBeenCalled();
+  });
+
   it("allows normal snapshot confirmation after a late HTTP acceptance", async () => {
     const { bot, intent, refresh } = await setup("place", "accepted", ["new"]);
     bot.orderIntents.markAccepted(intent, "request");
