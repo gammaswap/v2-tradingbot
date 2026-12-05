@@ -1,4 +1,4 @@
-import { NonceManager, TimeInForce } from "@gammaswap/v2-exchange-sdk";
+import { NonceManager, TimeInForce, type OrderStatusResponse } from "@gammaswap/v2-exchange-sdk";
 
 export type IntentStatus =
   "reserved" | "attempted" | "accepted" | "unknown" | "rejected" | "completed" | "unfulfillable";
@@ -53,6 +53,8 @@ export type TrackedOrderIntent = OrderIntentInput & {
   expectedOrderHash: string | null;
   requestHash: string | null;
   nextRetryAt: number;
+  nextRecoveryAt: number;
+  recoveryStatus: OrderStatusResponse | null;
   outcome?: IntentOutcome;
   replacementNonce?: bigint;
 };
@@ -109,6 +111,8 @@ export class OrderIntentManager {
       expectedOrderHash: null,
       requestHash: null,
       nextRetryAt: 0,
+      nextRecoveryAt: 0,
+      recoveryStatus: null,
       replacementNonce: normalized.kind === "cancel-replace" ? this.nonceManager.next() : undefined,
     } as TrackedOrderIntent;
     this.store.set(intent);
@@ -135,7 +139,9 @@ export class OrderIntentManager {
   }
 
   canAttempt(intent: TrackedOrderIntent, now = Date.now()): boolean {
-    return this.awaitsConfirmation(intent) && now >= intent.nextRetryAt;
+    return (
+      intent.status !== "unknown" && this.awaitsConfirmation(intent) && now >= intent.nextRetryAt
+    );
   }
 
   markAttempted(intent: TrackedOrderIntent): void {
@@ -158,6 +164,9 @@ export class OrderIntentManager {
 
   markUnknown(intent: TrackedOrderIntent, requestHash: string | null = null): void {
     if (!this.awaitsConfirmation(intent)) return;
+    if (intent.status !== "unknown") {
+      intent.nextRecoveryAt = Date.now() + 1_000;
+    }
     intent.status = "unknown";
     if (requestHash != null) intent.requestHash = requestHash;
     this.store.set(intent);
