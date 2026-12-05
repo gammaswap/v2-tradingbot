@@ -40,6 +40,14 @@ import { measureAsync } from "../utils/timing.js";
 
 const logger = new Logger("api");
 
+function submissionTimingSummary(response: { data: unknown }): Record<string, unknown> {
+  const data = response.data;
+  return {
+    exchangeStatus:
+      data != null && typeof data === "object" && "status" in data ? data.status : undefined,
+  };
+}
+
 const PRICE_TENTH_CENT_SCALE = 1_000n;
 const SIZE_HUNDREDTH_SCALE = 10_000n;
 
@@ -443,7 +451,20 @@ export async function apiSendOrder(
     ...(order.nonce == null ? {} : { nonce: order.nonce }),
   };
   if (onPrepared) onPrepared(calculateOrderHash(wallet, input));
-  const res = await client.placeOrder(input);
+  const res = await measureAsync(
+    logger,
+    "place-order",
+    {
+      assetId: CFG.ASSET_ID,
+      epoch: order.epoch.toString(),
+      nonce: order.nonce?.toString(),
+      side: order.side,
+      price: order.price,
+      size: order.size,
+    },
+    () => client.placeOrder(input),
+    submissionTimingSummary,
+  );
 
   logger.debug("signedOrderMessage:", res.request);
   return res;
@@ -478,10 +499,22 @@ export async function apiCancelOrder(
     });
     onPrepared(hashCancelOrderJS(command, signingDomain()));
   }
-  const res =
-    orderHash.toLowerCase() === ZeroHash.toLowerCase()
-      ? await client.cancelAll({ ...input, ...nonceInput })
-      : await client.cancelOrder({ ...input, orderHash, ...nonceInput });
+  const cancelAll = orderHash.toLowerCase() === ZeroHash.toLowerCase();
+  const res = await measureAsync(
+    logger,
+    cancelAll ? "cancel-all" : "cancel-order",
+    {
+      assetId: CFG.ASSET_ID,
+      epoch: epoch.toString(),
+      orderHash,
+      nonce: nonce?.toString(),
+    },
+    () =>
+      cancelAll
+        ? client.cancelAll({ ...input, ...nonceInput })
+        : client.cancelOrder({ ...input, orderHash, ...nonceInput }),
+    submissionTimingSummary,
+  );
 
   logger.debug("signedCancelMessage:", res.request);
   return res;
@@ -547,7 +580,21 @@ export async function apiCancelReplaceOrder(
     });
     onPrepared(replacementHash, hashCancelReplaceOrderJS(command, signingDomain()));
   }
-  const res = await client.cancelReplaceOrder(orderInput);
+  const res = await measureAsync(
+    logger,
+    "cancel-replace-order",
+    {
+      assetId: CFG.ASSET_ID,
+      epoch: input.epoch.toString(),
+      orderHash: input.orderHash,
+      nonce: input.nonce.toString(),
+      side: input.side,
+      price: input.price,
+      size: input.size,
+    },
+    () => client.cancelReplaceOrder(orderInput),
+    submissionTimingSummary,
+  );
 
   logger.debug("signedCancelReplaceMessage:", res.request);
   return res;

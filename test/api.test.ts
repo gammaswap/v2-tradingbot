@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Wallet, ZeroAddress, ZeroHash } from "ethers";
-import { HttpTransportError, TimeInForce } from "@gammaswap/v2-exchange-sdk";
+import { HttpResponseError, HttpTransportError, TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { performance } from "node:perf_hooks";
 import { Logger } from "../src/utils/logger.js";
 import { CFG } from "../src/config/config.js";
@@ -337,6 +337,126 @@ describe("HTTP request timing", () => {
       });
     },
   );
+});
+
+describe("SDK submission timing", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const operations = ["place-order", "cancel-order", "cancel-all", "cancel-replace-order"] as const;
+  const wallet = new Wallet(`0x${"1".repeat(64)}`);
+  const target = `0x${"a".repeat(64)}`;
+  const order = { epoch: 7n, side: "buy", price: 401_000, size: 2_000_000, nonce: 123n } as const;
+
+  function submit(
+    operation: (typeof operations)[number],
+    onPrepared: (...hashes: string[]) => void,
+  ) {
+    const bot = createBotContext({
+      ASSET_ID: "123",
+      CHAIN_ID: 84532,
+      API_URL: "https://submission-timing.invalid/api/",
+      API_KEY: "",
+      API_SECRET: "",
+    });
+    return runWithBotContext(bot, () => {
+      if (operation === "place-order") return apiSendOrder(wallet, order, onPrepared);
+      if (operation === "cancel-replace-order")
+        return apiCancelReplaceOrder(
+          wallet,
+          {
+            ...order,
+            orderHash: target,
+            replacementNonce: 456n,
+          },
+          onPrepared,
+        );
+      return apiCancelOrder(
+        wallet,
+        7n,
+        operation === "cancel-all" ? ZeroHash : target,
+        123n,
+        onPrepared,
+      );
+    });
+  }
+
+  it.each(operations)(
+    "records %s without changing preparation or returned data",
+    async (operation) => {
+      const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined);
+      vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
+      const events: string[] = [];
+      const status =
+        operation === "place-order"
+          ? "REJECTED"
+          : operation === "cancel-replace-order"
+            ? "SUCCESS"
+            : "CANCELLED";
+      const fetchMock = vi.fn(async () => {
+        events.push("post");
+        return new Response(JSON.stringify({ status }), { status: 200 });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const result = await submit(operation, () => {
+        events.push("prepared");
+      });
+
+      expect(events).toEqual(["prepared", "post"]);
+      expect(result.data).toEqual({ status });
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(debug).toHaveBeenCalledWith(
+        "operation finished",
+        expect.objectContaining({
+          operation,
+          assetId: "123",
+          epoch: "7",
+          nonce: "123",
+          durationMs: expect.any(Number),
+          outcome: "returned",
+          exchangeStatus: status,
+        }),
+      );
+      const starts = debug.mock.calls.filter(([message]) => message === "operation started");
+      expect(starts.map(([, fields]) => (fields as Record<string, unknown>).operation)).toEqual([
+        operation,
+        "http",
+      ]);
+    },
+  );
+
+  it.each(operations)("records failed %s while preserving the SDK rejection", async (operation) => {
+    vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined);
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: "INVALID_ORDER" }), {
+            status: 400,
+            statusText: "Bad Request",
+          }),
+      ),
+    );
+
+    await expect(submit(operation, () => undefined)).rejects.toMatchObject({
+      constructor: HttpResponseError,
+      status: 400,
+      data: { error: "INVALID_ORDER" },
+    });
+    expect(warn).toHaveBeenCalledWith(
+      "operation finished",
+      expect.objectContaining({
+        operation,
+        epoch: "7",
+        nonce: "123",
+        durationMs: expect.any(Number),
+        outcome: "threw",
+      }),
+    );
+  });
 });
 
 describe("pre-submission order hashes", () => {
