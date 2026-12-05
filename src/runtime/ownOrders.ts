@@ -253,6 +253,11 @@ export function reconcileOwnOrderSnapshot(
   for (const intent of INTENTS.getOutstanding()) {
     const hash = intent.expectedOrderHash;
     if (intent.epoch !== snapshot.epoch || !hash) continue;
+    // Saved request results are resolved only after the whole private refresh succeeds.
+    if (intent.status === "unknown" && intent.recoveryStatus) {
+      awaitingTargetClosure.add(hash);
+      continue;
+    }
     if (!present.has(hash)) {
       // A request still in flight when the snapshot began may yet reach the exchange.
       const tracked = tracking.orders.get(hash);

@@ -4,6 +4,7 @@ import { createLocalOrderBookState, installBookSnapshot } from "../src/runtime/o
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ZeroHash } from "ethers";
 import { HttpResponseError } from "@gammaswap/v2-exchange-sdk";
+import type { OrderStatusResponse } from "@gammaswap/v2-exchange-sdk";
 import type { ApiAssetResponse, PendingOrder } from "../src/utils/types.js";
 
 const apiGetAsset = vi.fn();
@@ -1822,6 +1823,178 @@ describe("unknown order request recovery", () => {
       if (kind === "place") expect(apiGetOrderStatus).toHaveBeenCalledExactlyOnceWith("0xorder");
       else expect(apiGetOrderStatus).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe("recovered request reconciliation", () => {
+  async function setup(
+    kind: "place" | "cancel" | "cancel-replace",
+    outcome: OrderStatusResponse["outcome"],
+    live: string[] = [],
+  ) {
+    const { prepareOwnOrder } = await import("../src/runtime/ownOrders.js");
+    const bot = createBotContext({ ASSET_ID: "123" });
+    bot.state.epoch = 4n;
+    const intent = bot.orderIntents.getOrCreate({
+      kind,
+      assetId: "123",
+      epoch: 4n,
+      slot: "bid",
+      side: "buy",
+      price: 400_000,
+      size: 10,
+      targetOrderHash: "old",
+    });
+    runWithBotContext(bot, () => prepareOwnOrder(intent, "new"));
+    bot.orderIntents.markAttempted(intent);
+    bot.orderIntents.markUnknown(intent, "request");
+    const receipt: OrderStatusResponse = {
+      hash: "request",
+      kind: kind === "place" ? "placement" : kind === "cancel" ? "cancellation" : kind,
+      processingStatus: "completed",
+      outcome,
+    };
+    intent.recoveryStatus = receipt;
+    const snapshot = {
+      assetId: 123n,
+      epoch: 4n,
+      seqId: 10n,
+      buys: live.map((id): PendingOrder => ({
+        id,
+        epoch: 4n,
+        side: "buy",
+        price: 400_000,
+        size: 10,
+        time: 1,
+      })),
+      sells: [],
+    };
+    apiGetPending.mockResolvedValue(snapshot);
+    apiGetBalance.mockResolvedValue({ balance: 100n, pending: 0n, txId: 5n });
+    apiGetPosition.mockResolvedValue({
+      assetId: 123n,
+      epoch: 4n,
+      bookSeqId: 10n,
+      txId: 5n,
+      size: 7n,
+      side: false,
+    });
+    return {
+      bot,
+      intent,
+      receipt,
+      snapshot,
+      refresh: () =>
+        runWithBotContext(bot, () => refreshPrivateState({ address: "account" } as never)),
+    };
+  }
+
+  it.each([
+    ["place", "accepted", ["new"], "order-accepted"],
+    ["place", "accepted", [], "order-accepted"],
+    ["place", "rejected", [], "order-rejected"],
+    ["cancel", "cancelled", [], "cancel-succeeded"],
+    ["cancel", "cancel-failed", ["old"], "cancel-failed"],
+    ["cancel-replace", "replaced", ["new"], "cancel-replace-succeeded"],
+    ["cancel-replace", "replaced", [], "cancel-replace-succeeded"],
+    ["cancel-replace", "cancelled-replacement-rejected", [], "cancel-succeeded-replacement-failed"],
+    ["cancel-replace", "cancel-replace-failed", ["old"], "replacement-failed"],
+  ] as const)("resolves %s / %s against live orders %j", async (kind, outcome, live, expected) => {
+    const { bot, intent, refresh } = await setup(kind, outcome, [...live]);
+    await expect(refresh()).resolves.toBe(10n);
+    expect(intent.status).toBe("completed");
+    expect(intent.outcome).toBe(expected);
+    expect(bot.orderIntents.getOutstanding()).toEqual([]);
+    expect([...bot.state.pending.keys()]).toEqual(live);
+    expect(bot.state.invBase).toBe(7);
+    expect(bot.state.accountBalance).toBe(100);
+    expect(bot.state.ownOrders.orders.get("new")?.status).not.toBe("submitted");
+    await refresh();
+    expect(bot.state.invBase).toBe(7);
+    expect(bot.state.accountBalance).toBe(100);
+    if (expected.includes("failed") || expected === "order-rejected") {
+      if (kind !== "cancel")
+        expect(
+          bot.quoteCooldowns.isCoolingDown({
+            assetId: "123",
+            epoch: 4n,
+            quoteSlot: "bid",
+          }),
+        ).toBe(true);
+    }
+  });
+
+  it.each([
+    ["place", "rejected", ["new"]],
+    ["cancel", "cancelled", ["old"]],
+    ["cancel-replace", "replaced", ["old", "new"]],
+    ["cancel-replace", "cancelled-replacement-rejected", ["new"]],
+    ["cancel-replace", "cancel-replace-failed", ["new"]],
+  ] as const)("retains conflicting %s / %s", async (kind, outcome, live) => {
+    const { bot, intent, receipt, refresh } = await setup(kind, outcome, [...live]);
+    await refresh();
+    expect(intent.status).toBe("unknown");
+    expect(intent.recoveryStatus).toBe(receipt);
+    expect(bot.orderIntents.getOutstanding()).toEqual([intent]);
+  });
+
+  it.each(["network", "old-position", "old-orders", "old-balance"])(
+    "keeps the receipt through a failed refresh (%s) and resolves it on retry",
+    async (failure) => {
+      const { bot, intent, receipt, refresh } = await setup("place", "accepted", ["new"]);
+      if (failure === "network") apiGetBalance.mockRejectedValueOnce(new Error("network"));
+      if (failure === "old-position") bot.state.inventorySeq = { epoch: 4n, seqId: 11n };
+      if (failure === "old-orders") bot.state.ownOrders.seqId = 11n;
+      if (failure === "old-balance")
+        bot.state.balanceTracking.snapshot = { txId: 6n, balance: 100n };
+      await expect(refresh()).resolves.toBeNull();
+      expect(intent.status).toBe("unknown");
+      expect(intent.recoveryStatus).toBe(receipt);
+      bot.state.inventorySeq = null;
+      bot.state.ownOrders.seqId = null;
+      apiGetBalance.mockResolvedValue({ balance: 100n, pending: 0n, txId: 6n });
+      await expect(refresh()).resolves.toBe(10n);
+      expect(intent.status).toBe("completed");
+    },
+  );
+
+  it("waits for a new refresh if the receipt arrives during the snapshot requests", async () => {
+    const { intent, receipt, snapshot, refresh } = await setup("place", "accepted", ["new"]);
+    intent.recoveryStatus = null;
+    let resolve!: (value: typeof snapshot) => void;
+    apiGetPending.mockReturnValueOnce(
+      new Promise<typeof snapshot>((done) => {
+        resolve = done;
+      }),
+    );
+    const task = refresh();
+    intent.recoveryStatus = receipt;
+    resolve(snapshot);
+    await task;
+    expect(intent.status).toBe("unknown");
+    await refresh();
+    expect(intent.status).toBe("completed");
+  });
+
+  it("retains a terminal order receipt while the snapshot still shows that order live", async () => {
+    const { intent, receipt, refresh } = await setup("place", "accepted", ["new"]);
+    receipt.order = {
+      hash: "new",
+      status: "filled",
+      originalSize: 10n,
+      filledSize: 10n,
+      remainingSize: 0n,
+      cancelledSize: 0n,
+    };
+    await refresh();
+    expect(intent.status).toBe("unknown");
+  });
+
+  it("allows normal snapshot confirmation after a late HTTP acceptance", async () => {
+    const { bot, intent, refresh } = await setup("place", "accepted", ["new"]);
+    bot.orderIntents.markAccepted(intent, "request");
+    await refresh();
+    expect(intent.status).toBe("completed");
   });
 });
 

@@ -60,7 +60,7 @@ import {
   resolveOwnOrderEpoch,
 } from "./ownOrders.js";
 import { newerEpochObserved, type PrivateStream } from "./marketData.js";
-import type { TrackedOrderIntent } from "./orderIntent.js";
+import type { IntentOutcome, TrackedOrderIntent } from "./orderIntent.js";
 import { applyPositionSnapshot } from "./inventory.js";
 import { retainUnresolvedEpoch, type SettlingEpoch } from "./state.js";
 import { reconcileAssetEpoch } from "./assetLifecycle.js";
@@ -326,6 +326,8 @@ export async function refreshPrivateState(
     const outstanding = ORDER_INTENTS.getOutstanding();
     const comparable = ready() && outstanding.length === 0;
     const acknowledged = outstanding.filter((intent) => intent.status === "accepted");
+    // Only receipts known before these requests can be reconciled against their snapshots.
+    const recovered = outstanding.filter((intent) => intent.recoveryStatus != null);
     const [pendingResp, balance, position] = await Promise.all([
       apiGetPending(wallet.address, epoch),
       apiGetBalance(),
@@ -368,6 +370,7 @@ export async function refreshPrivateState(
     });
     if (!balanceApplied || !ordersApplied || !positionApplied || position.bookSeqId == null)
       return null;
+    finalizeRecoveredOrderIntents(recovered, pendingResp.seqId);
     tracking.verified =
       stable &&
       balance.txId != null &&
@@ -893,6 +896,79 @@ async function pendingViews(wallet: Wallet, intents: TrackedOrderIntent[], strea
     }
   }
   return views;
+}
+
+/** Apply saved receipts only after all private snapshots have been accepted. */
+function finalizeRecoveredOrderIntents(intents: TrackedOrderIntent[], seqId: bigint): void {
+  for (const intent of intents) {
+    const result = intent.recoveryStatus;
+    if (
+      !result ||
+      intent.status !== "unknown" ||
+      intent.epoch !== STATE.epoch ||
+      !ORDER_INTENTS.awaitsConfirmation(intent)
+    )
+      continue;
+    const replacementPresent =
+      intent.expectedOrderHash != null && STATE.pending.has(intent.expectedOrderHash);
+    const targetPresent = intent.kind !== "place" && STATE.pending.has(intent.targetOrderHash);
+    const order = intent.kind === "place" ? result.order : result.replacementOrder;
+    if (
+      replacementPresent &&
+      order &&
+      ["filled", "cancelled", "expired", "rejected"].includes(order.status)
+    )
+      continue;
+    let outcome: IntentOutcome;
+    if (intent.kind === "place") {
+      if (result.outcome === "accepted") outcome = "order-accepted";
+      else if (result.outcome === "rejected" && !replacementPresent) outcome = "order-rejected";
+      else continue;
+    } else if (intent.kind === "cancel") {
+      if (result.outcome === "cancelled" && !targetPresent) outcome = "cancel-succeeded";
+      else if (result.outcome === "cancel-failed") outcome = "cancel-failed";
+      else continue;
+    } else {
+      if (result.outcome === "replaced" && !targetPresent) outcome = "cancel-replace-succeeded";
+      else if (
+        result.outcome === "cancelled-replacement-rejected" &&
+        !targetPresent &&
+        !replacementPresent
+      )
+        outcome = "cancel-succeeded-replacement-failed";
+      else if (result.outcome === "cancel-replace-failed" && !replacementPresent)
+        outcome = "replacement-failed";
+      else continue;
+    }
+
+    if (outcome === "order-rejected") {
+      handlePlaceOrderResponse(intent, { data: { status: "REJECTED", reason: result.reason } });
+    } else if (
+      outcome === "replacement-failed" ||
+      outcome === "cancel-succeeded-replacement-failed"
+    ) {
+      handleCancelReplaceResponse(intent, {
+        data: {
+          status:
+            outcome === "replacement-failed"
+              ? "REPLACEMENT_FAILED"
+              : "CANCEL_COMMITTED_REPLACEMENT_FAILED",
+          reason: result.reason,
+        },
+      });
+    } else ORDER_INTENTS.markCompleted(intent, outcome);
+
+    finishIntentSubmission(intent);
+    const tracked =
+      intent.expectedOrderHash && STATE.ownOrders.orders.get(intent.expectedOrderHash);
+    if (tracked && tracked.status === "submitted" && !replacementPresent) {
+      // The completed request predates the snapshot: this order is no longer resting.
+      tracked.status = "closed";
+      tracked.order = { ...tracked.order, size: 0 };
+      tracked.seqId = seqId;
+      STATE.balanceTracking.orderRevision++;
+    }
+  }
 }
 
 /** Save definitive request results; account reconciliation applies them separately. */
