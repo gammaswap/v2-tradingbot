@@ -4,6 +4,8 @@ import { createLocalOrderBookState, installBookSnapshot } from "../src/runtime/o
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ZeroHash } from "ethers";
 import { HttpResponseError } from "@gammaswap/v2-exchange-sdk";
+import { performance } from "node:perf_hooks";
+import { Logger } from "../src/utils/logger.js";
 import type { OrderStatusResponse } from "@gammaswap/v2-exchange-sdk";
 import type { ApiAssetResponse, PendingOrder } from "../src/utils/types.js";
 
@@ -113,6 +115,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -1028,6 +1031,10 @@ describe("active quote batches", () => {
   it.each(["place", "cancel-replace"] as const)(
     "settles every concurrent %s submission before requesting a reprice",
     async (kind) => {
+      const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined);
+      let elapsed = 0;
+      vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+      const phase = kind === "place" ? "placements" : "replacements";
       if (kind === "cancel-replace") {
         addPendingBuy("old-buy-1", 300_000);
         addPendingBuy("old-buy-2", 200_000);
@@ -1076,7 +1083,15 @@ describe("active quote batches", () => {
       );
       expect(intents[0].status).toBe("attempted");
       expect(finished).toBe(false);
+      expect(debug).not.toHaveBeenCalledWith(
+        "operation finished",
+        expect.objectContaining({
+          operation: "quote-submission-group",
+          phase,
+        }),
+      );
 
+      elapsed = 250;
       for (const response of responses.slice(0, -1)) {
         response.resolve(kind === "place" ? accepted : replaced);
       }
@@ -1084,6 +1099,19 @@ describe("active quote batches", () => {
       expect(kind === "place" ? apiCancelReplaceOrder : apiSendOrder).not.toHaveBeenCalled();
       expect(intents.every((intent) => intent.status === "accepted")).toBe(true);
       expect(botContext.orderIntents.getOutstanding()).toEqual(intents);
+      expect(debug).toHaveBeenCalledWith(
+        "operation finished",
+        expect.objectContaining({
+          operation: "quote-submission-group",
+          phase,
+          assetId: "123",
+          epoch: "4",
+          candidates: count,
+          rejectedTasks: 0,
+          durationMs: 250,
+          outcome: "returned",
+        }),
+      );
     },
   );
 
@@ -1667,9 +1695,62 @@ describe("active quote batches", () => {
     expect(apiGetPending).not.toHaveBeenCalled();
   });
 
+  it("records an unhandled group task failure after the remaining submission settles", async () => {
+    const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined);
+    for (const hash of ["first", "second"]) {
+      botContext.orderIntents.getOrCreate({
+        kind: "cancel",
+        assetId: "123",
+        epoch: 4n,
+        slot: hash,
+        targetOrderHash: hash,
+      });
+    }
+    apiGetPending.mockResolvedValue({
+      epoch: 4n,
+      buys: [{ id: "first" }, { id: "second" }],
+      sells: [],
+    });
+    const error = new Error("intent tracking failed");
+    vi.spyOn(botContext.orderIntents, "markAttempted").mockImplementationOnce(() => {
+      throw error;
+    });
+    const response = deferred<{ data: { status: string } }>();
+    const started = deferred<void>();
+    apiCancelOrder.mockImplementationOnce(() => {
+      started.resolve();
+      return response.promise;
+    });
+    let finished = false;
+    const task = runWithBotContext(botContext, () => reconcileOrderIntents(wallet)).catch(
+      (caught) => {
+        finished = true;
+        return caught;
+      },
+    );
+    await started.promise;
+    expect(finished).toBe(false);
+    response.resolve({ data: { status: "CANCELLED" } });
+    expect(await task).toBe(error);
+    expect(debug).toHaveBeenCalledWith(
+      "operation finished",
+      expect.objectContaining({
+        operation: "quote-submission-group",
+        phase: "cancellations",
+        candidates: 2,
+        rejectedTasks: 1,
+        durationMs: expect.any(Number),
+        outcome: "returned",
+      }),
+    );
+  });
+
   it.each([false, true])(
     "settles concurrent cancellations before verification (failure=%s)",
     async (failure) => {
+      const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined);
+      let elapsed = 0;
+      vi.spyOn(performance, "now").mockImplementation(() => elapsed);
       const hashes = ["0xcancel-first", "0xcancel-second"];
       const intents = hashes.map((hash) =>
         botContext.orderIntents.getOrCreate({
@@ -1726,7 +1807,15 @@ describe("active quote batches", () => {
       expect(intents[1].status).toBe("accepted");
       expect(intents[0].status).toBe("attempted");
       expect(apiGetPending).toHaveBeenCalledTimes(1);
+      expect(debug).not.toHaveBeenCalledWith(
+        "operation finished",
+        expect.objectContaining({
+          operation: "quote-submission-group",
+          phase: "cancellations",
+        }),
+      );
 
+      elapsed = 300;
       if (failure) {
         first.reject(new Error("network"));
       } else {
@@ -1737,6 +1826,19 @@ describe("active quote batches", () => {
       expect(apiGetPending).toHaveBeenCalledTimes(2);
       expect(intents[0].nonce).toBe(firstNonce);
       expect(intents[0].status).toBe(failure ? "unknown" : "completed");
+      expect(debug).toHaveBeenCalledWith(
+        "operation finished",
+        expect.objectContaining({
+          operation: "quote-submission-group",
+          phase: "cancellations",
+          assetId: "123",
+          epoch: "4",
+          candidates: 2,
+          rejectedTasks: 0,
+          durationMs: 300,
+          outcome: "returned",
+        }),
+      );
       expect(botContext.orderIntents.getOutstanding("cancel")).toEqual(failure ? [intents[0]] : []);
     },
   );

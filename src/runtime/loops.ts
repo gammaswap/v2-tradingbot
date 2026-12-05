@@ -75,6 +75,7 @@ import {
 import { RUNTIME_QUOTE_COOLDOWNS as QUOTE_COOLDOWNS } from "./context.js";
 import { PROTOCOL_TICK_SIZE } from "../utils/protocolPrice.js";
 import { Logger } from "../utils/logger.js";
+import { measureAsync } from "../utils/timing.js";
 
 const logger = new Logger("loops");
 const STALE_QUOTE_RETRY_MS = 1_000;
@@ -464,10 +465,26 @@ function quotePricesMoved(previous: readonly number[], current: readonly number[
 }
 
 async function submitQuoteGroup<T>(
+  phase: "replacements" | "cancellations" | "placements",
   instructions: readonly T[],
   submit: (instruction: T) => Promise<void>,
 ): Promise<void> {
-  const results = await Promise.allSettled(instructions.map(submit));
+  if (instructions.length === 0) return;
+
+  const results = await measureAsync(
+    logger,
+    "quote-submission-group",
+    {
+      assetId: CFG.ASSET_ID,
+      epoch: STATE.epoch.toString(),
+      phase,
+      candidates: instructions.length,
+    },
+    () => Promise.allSettled(instructions.map(submit)),
+    (settled) => ({
+      rejectedTasks: settled.filter((result) => result.status === "rejected").length,
+    }),
+  );
 
   for (const result of results) {
     if (result.status === "rejected") {
@@ -716,7 +733,7 @@ export async function runQuoteMaintenance(
       ? { epoch: batchEpoch, price: STATE.fairValue.protocolPrice }
       : null;
 
-  await submitQuoteGroup(cancelReplaces, async (instr) => {
+  await submitQuoteGroup("replacements", cancelReplaces, async (instr) => {
     const quoteSlot = instr.quoteSlot ?? makeQuoteSlot(instr.side, instr.price);
     if (QUOTE_COOLDOWNS.isCoolingDown({ assetId: CFG.ASSET_ID, epoch: batchEpoch, quoteSlot })) {
       return;
@@ -847,7 +864,7 @@ export async function runQuoteMaintenance(
   const occupiedSlots = new Set(
     Array.from(STATE.pending.values(), (order) => makeQuoteSlot(order.side, order.price)),
   );
-  await submitQuoteGroup(newOrders, async (instr) => {
+  await submitQuoteGroup("placements", newOrders, async (instr) => {
     const slot = instr.quoteSlot ?? makeQuoteSlot(instr.side, instr.price);
     if (
       QUOTE_COOLDOWNS.isCoolingDown({
@@ -1101,7 +1118,7 @@ export async function reconcileOrderIntents(
     return false;
 
   const remoteAttempts = new Set<bigint>();
-  await submitQuoteGroup(cancellations, async (intent) => {
+  await submitQuoteGroup("cancellations", cancellations, async (intent) => {
     if (intent.kind !== "cancel") return;
     if (!views.get(intent.epoch)!.has(intent.targetOrderHash)) {
       ORDER_INTENTS.markCompleted(intent);
