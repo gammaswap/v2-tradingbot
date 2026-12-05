@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Wallet, ZeroAddress, ZeroHash } from "ethers";
 import { HttpTransportError, TimeInForce } from "@gammaswap/v2-exchange-sdk";
+import { performance } from "node:perf_hooks";
+import { Logger } from "../src/utils/logger.js";
 import { CFG } from "../src/config/config.js";
 import { createBotContext, runWithBotContext } from "../src/runtime/context.js";
 import {
@@ -259,6 +261,82 @@ describe("API client configuration", () => {
   it("passes the configured timeout to the SDK info client", () => {
     expect(getInfoClientOptions().timeoutMs).toBe(CFG.API_TIMEOUT_MS);
   });
+});
+
+describe("HTTP request timing", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([200, 400, 429])("records HTTP %s and preserves the response", async (status) => {
+    const bot = createBotContext({ ASSET_ID: "123", API_KEY: "private-key", API_SECRET: "" });
+    const response = new Response("original body", { status });
+    const fetchMock = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal("fetch", fetchMock);
+    const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined);
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
+    vi.spyOn(performance, "now").mockReturnValueOnce(100).mockReturnValueOnce(145.6);
+    const url = "https://exchange.invalid/orders?token=private-query";
+    const controller = new AbortController();
+    const init = {
+      method: "POST",
+      body: "private-body",
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json" },
+    };
+
+    const result = await runWithBotContext(bot, () => getInfoClientOptions().fetch(url, init));
+
+    expect(result).toBe(response);
+    expect(await result.text()).toBe("original body");
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(url, {
+      ...init,
+      headers: expect.any(Headers),
+    });
+    const headers = fetchMock.mock.calls[0][1].headers as Headers;
+    expect(headers.get("X-API-KEY")).toBe("private-key");
+    expect(headers.get("Content-Type")).toBe("application/json");
+    expect(debug).toHaveBeenLastCalledWith("operation finished", {
+      assetId: "123",
+      method: "POST",
+      path: "/orders",
+      operation: "http",
+      timingId: expect.any(Number),
+      durationMs: 46,
+      outcome: "returned",
+      httpStatus: status,
+      httpOk: status === 200,
+    });
+    expect(JSON.stringify(debug.mock.calls)).not.toContain("private-");
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([new Error("network"), new DOMException("aborted", "AbortError")])(
+    "records a failed fetch and preserves its error: %s",
+    async (error) => {
+      const bot = createBotContext({ ASSET_ID: "123", API_KEY: "", API_SECRET: "" });
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(error));
+      vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined);
+      const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
+      vi.spyOn(performance, "now").mockReturnValueOnce(100).mockReturnValueOnce(130);
+
+      await expect(
+        runWithBotContext(bot, () =>
+          getInfoClientOptions().fetch("https://exchange.invalid/balances"),
+        ),
+      ).rejects.toBe(error);
+
+      expect(warn).toHaveBeenCalledExactlyOnceWith("operation finished", {
+        assetId: "123",
+        method: "GET",
+        path: "/balances",
+        operation: "http",
+        timingId: expect.any(Number),
+        durationMs: 30,
+        outcome: "threw",
+      });
+    },
+  );
 });
 
 describe("pre-submission order hashes", () => {

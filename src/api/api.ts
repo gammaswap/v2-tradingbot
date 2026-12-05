@@ -36,6 +36,7 @@ import type {
 } from "../utils/types.js";
 import { assertProtocolOrder, assertProtocolPrice } from "../utils/protocolPrice.js";
 import { Logger } from "../utils/logger.js";
+import { measureAsync } from "../utils/timing.js";
 
 const logger = new Logger("api");
 
@@ -52,7 +53,20 @@ const sdkFetch: FetchLike = async (url, init = {}) => {
     headers.set("X-SIGNATURE", createHmac("sha256", CFG.API_SECRET).update(body).digest("hex"));
   }
 
-  return fetch(url, { ...init, headers });
+  return measureAsync(
+    logger,
+    "http",
+    {
+      assetId: CFG.ASSET_ID,
+      method: init.method ?? "GET",
+      path: new URL(String(url)).pathname,
+    },
+    () => fetch(url, { ...init, headers }),
+    (response) => ({
+      httpStatus: response.status,
+      httpOk: response.ok,
+    }),
+  );
 };
 
 export function getInfoClientOptions() {
