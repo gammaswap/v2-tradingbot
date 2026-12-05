@@ -11,6 +11,7 @@ const apiGetAssetAtEpoch = vi.fn();
 const apiGetBalance = vi.fn();
 const apiGetPending = vi.fn();
 const apiGetPosition = vi.fn();
+const apiGetOrderStatus = vi.fn();
 const apiGetClaimable = vi.fn();
 const apiClaim = vi.fn();
 const apiCancelOrder = vi.fn();
@@ -23,6 +24,7 @@ vi.mock("../src/api/api.js", () => ({
   apiGetBalance,
   apiGetPending,
   apiGetPosition,
+  apiGetOrderStatus,
   apiGetClaimable,
   apiClaim,
   apiCancelOrder,
@@ -47,6 +49,7 @@ const {
   cancelQuotesWhileStale,
   cancelQuotesForExpiredEpoch,
   reconcileOrderIntents,
+  recoverUnknownOrderIntents,
   refreshPrivateState,
   runAssetEpochCheck,
   runAggression,
@@ -100,6 +103,7 @@ beforeEach(() => {
   apiGetBalance.mockReset();
   apiGetPending.mockReset();
   apiGetPosition.mockReset();
+  apiGetOrderStatus.mockReset();
   apiGetClaimable.mockReset();
   apiClaim.mockReset();
   apiCancelOrder.mockReset();
@@ -1699,6 +1703,126 @@ describe("active quote batches", () => {
       expect(botContext.orderIntents.getOutstanding()).toContain(intent);
     },
   );
+});
+
+describe("unknown order request recovery", () => {
+  function setup(kind: "place" | "cancel" | "cancel-replace" = "place") {
+    const bot = createBotContext({ ASSET_ID: "123" });
+    const intent = bot.orderIntents.getOrCreate({
+      kind,
+      assetId: "123",
+      epoch: 4n,
+      slot: "old-target",
+      side: "buy",
+      price: 300_000,
+      size: 1,
+      targetOrderHash: "0xold",
+    });
+    bot.orderIntents.markAttempted(intent);
+    intent.expectedOrderHash = "0xorder";
+    bot.orderIntents.markUnknown(intent, "0xrequest");
+    return { bot, intent, recover: () => runWithBotContext(bot, recoverUnknownOrderIntents) };
+  }
+
+  it.each(["place", "cancel", "cancel-replace"] as const)(
+    "saves a completed %s result without completing the intent or changing balances",
+    async (kind) => {
+      const { bot, intent, recover } = setup(kind);
+      const status = {
+        hash: "0xrequest",
+        kind: kind === "place" ? "placement" : kind === "cancel" ? "cancellation" : kind,
+        processingStatus: "completed",
+        outcome: "rejected",
+      };
+      apiGetOrderStatus.mockResolvedValue(status);
+      await expect(recover()).resolves.toBe(false);
+      expect(apiGetOrderStatus).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      const balance = bot.state.baseBal;
+
+      await expect(recover()).resolves.toBe(true);
+
+      expect(apiGetOrderStatus).toHaveBeenCalledExactlyOnceWith("0xrequest");
+      expect(intent.recoveryStatus).toBe(status);
+      expect(intent.status).toBe("unknown");
+      expect(bot.state.baseBal).toBe(balance);
+      expect(bot.orderIntents.canAttempt(intent, Date.now() + 60_000)).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(recover()).resolves.toBe(true);
+      expect(apiGetOrderStatus).toHaveBeenCalledOnce();
+      expect(apiSendOrder).not.toHaveBeenCalled();
+      expect(apiCancelOrder).not.toHaveBeenCalled();
+      expect(apiCancelReplaceOrder).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["pending", "unknown", "error", "wrong-kind", "no-outcome"])(
+    "keeps reservations and throttles polling after %s",
+    async (result) => {
+      const { bot, intent, recover } = setup();
+      if (result === "error") apiGetOrderStatus.mockRejectedValue(new Error("network"));
+      else
+        apiGetOrderStatus.mockResolvedValue({
+          hash: "0xrequest",
+          kind: result === "wrong-kind" ? "cancellation" : "placement",
+          processingStatus: ["pending", "unknown"].includes(result) ? result : "completed",
+          outcome: result === "no-outcome" ? null : "accepted",
+        });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(recover()).resolves.toBe(false);
+      expect(intent.recoveryStatus).toBeNull();
+      expect(bot.orderIntents.getOutstanding()).toEqual([intent]);
+      await expect(recover()).resolves.toBe(false);
+      expect(apiGetOrderStatus).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(recover()).resolves.toBe(false);
+      expect(apiGetOrderStatus).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["accepted", "completed"] as const)(
+    "ignores a status response after the stream marks the intent %s",
+    async (confirmed) => {
+      const { bot, intent, recover } = setup();
+      type Status = {
+        hash: string;
+        kind: string;
+        processingStatus: string;
+        outcome: string;
+      };
+      let resolve!: (status: Status) => void;
+      apiGetOrderStatus.mockReturnValue(
+        new Promise<Status>((done) => {
+          resolve = done;
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      const task = recover();
+      if (confirmed === "accepted") bot.orderIntents.markAccepted(intent, "0xrequest");
+      else bot.orderIntents.markCompleted(intent);
+      resolve({
+        hash: "0xrequest",
+        kind: "placement",
+        processingStatus: "completed",
+        outcome: "rejected",
+      });
+      await expect(task).resolves.toBe(false);
+      expect(intent.recoveryStatus).toBeNull();
+      expect(intent.status).toBe(confirmed);
+    },
+  );
+
+  it("uses the order hash only for placements when the request hash is missing", async () => {
+    for (const kind of ["place", "cancel", "cancel-replace"] as const) {
+      const { intent, recover } = setup(kind);
+      intent.requestHash = null;
+      apiGetOrderStatus.mockReset().mockResolvedValue({ processingStatus: "unknown" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(recover()).resolves.toBe(false);
+      if (kind === "place") expect(apiGetOrderStatus).toHaveBeenCalledExactlyOnceWith("0xorder");
+      else expect(apiGetOrderStatus).not.toHaveBeenCalled();
+    }
+  });
 });
 
 describe("order intent reconciliation", () => {

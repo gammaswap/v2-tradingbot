@@ -15,6 +15,7 @@ import {
   apiGetAsset,
   apiGetAssetAtEpoch,
   apiGetPending,
+  apiGetOrderStatus,
   apiGetPosition,
   apiSendOrder,
 } from "../api/api.js";
@@ -892,6 +893,48 @@ async function pendingViews(wallet: Wallet, intents: TrackedOrderIntent[], strea
     }
   }
   return views;
+}
+
+/** Save definitive request results; account reconciliation applies them separately. */
+export async function recoverUnknownOrderIntents(): Promise<boolean> {
+  const intents = ORDER_INTENTS.getOutstanding().filter((intent) => intent.status === "unknown");
+  await Promise.all(
+    intents.map(async (intent) => {
+      if (intent.recoveryStatus || nowMs() < intent.nextRecoveryAt) return;
+      const hash =
+        intent.requestHash ?? (intent.kind === "place" ? intent.expectedOrderHash : null);
+      if (!hash) return;
+      intent.nextRecoveryAt = nowMs() + 1_000;
+      try {
+        const status = await apiGetOrderStatus(hash);
+        // The stream may have confirmed or completed this intent during the request.
+        if (intent.status !== "unknown" || !ORDER_INTENTS.awaitsConfirmation(intent)) return;
+        const kind =
+          intent.kind === "place"
+            ? "placement"
+            : intent.kind === "cancel"
+              ? "cancellation"
+              : "cancel-replace";
+        if (
+          status.processingStatus === "completed" &&
+          status.kind === kind &&
+          status.outcome != null
+        ) {
+          intent.recoveryStatus = status;
+        }
+      } catch (error) {
+        logger.warn(`unable to recover order request ${hash}:`, errorMessage(error));
+      } finally {
+        intent.nextRecoveryAt = nowMs() + 1_000;
+      }
+    }),
+  );
+  return intents.some(
+    (intent) =>
+      intent.status === "unknown" &&
+      ORDER_INTENTS.awaitsConfirmation(intent) &&
+      intent.recoveryStatus != null,
+  );
 }
 
 export async function reconcileOrderIntents(
