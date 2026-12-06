@@ -1,3 +1,10 @@
+import {
+  additionalMargin,
+  publishLocalBalance,
+  applyBalanceSnapshot,
+  confirmedReservations,
+  projectedBalance,
+} from "./accountBalance.js";
 import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE } from "./context.js";
 import {
   apiCancelOrder,
@@ -6,7 +13,9 @@ import {
   apiGetBalance,
   apiGetClaimable,
   apiGetAsset,
+  apiGetAssetAtEpoch,
   apiGetPending,
+  apiGetOrderStatus,
   apiGetPosition,
   apiSendOrder,
 } from "../api/api.js";
@@ -18,9 +27,9 @@ import {
   clamp,
   roundToTick,
   roundToOrderLot,
-  getOrderKey,
 } from "../utils/utils.js";
 import {
+  hasFreshFairValue,
   midPrice,
   referencePrice,
   shouldPauseForFairValue,
@@ -33,6 +42,7 @@ import {
   canAggressBuy,
   canAggressSell,
   capOrderSizeByMargin,
+  availableCollateral,
   calculateCurrentRiskAversion,
   calculateBidAndAsk,
   calculateInventorySkew,
@@ -41,22 +51,34 @@ import {
 import { Wallet, ZeroHash } from "ethers";
 import { markFairValueStale, refreshFairValueFromCachedOracle } from "./fairValue.js";
 import type { PendingOrder, AssetEpochCheckResult, BookSnapshot } from "../utils/types.js";
-import { TimeInForce } from "@gammaswap/v2-exchange-sdk";
+import { HttpResponseError, TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { makeQuoteSlot, planOrders } from "./orderPlanner.js";
-import { canTradeCurrentAsset } from "./tradingGuards.js";
+import { canTradeCurrentAsset, isCurrentEpochExpired, isEpochResolved } from "./tradingGuards.js";
+import {
+  prepareOwnOrder,
+  finishIntentSubmission,
+  reconcileOwnOrderSnapshot,
+  resolveOwnOrderEpoch,
+} from "./ownOrders.js";
+import { newerEpochObserved, type PrivateStream } from "./marketData.js";
+import type { IntentOutcome, TrackedOrderIntent } from "./orderIntent.js";
+import { applyPositionSnapshot } from "./inventory.js";
+import { retainUnresolvedEpoch, type SettlingEpoch } from "./state.js";
 import { reconcileAssetEpoch } from "./assetLifecycle.js";
 import { RUNTIME_ORDER_INTENTS as ORDER_INTENTS } from "./context.js";
 import {
   handleCancelReplaceResponse,
   handleCancelResponse,
+  handleOrderRejectionError,
   handlePlaceOrderResponse,
 } from "./intentResponses.js";
 import { RUNTIME_QUOTE_COOLDOWNS as QUOTE_COOLDOWNS } from "./context.js";
-import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
 import { PROTOCOL_TICK_SIZE } from "../utils/protocolPrice.js";
 import { Logger } from "../utils/logger.js";
+import { measureAsync } from "../utils/timing.js";
 
 const logger = new Logger("loops");
+const STALE_QUOTE_RETRY_MS = 1_000;
 
 /**
  * Whether this bot's asset has resting orders in `epoch`. The account's
@@ -207,25 +229,103 @@ export async function cancelAllOpenOrdersOnShutdown(
   logger.error("shutdown cancellation finished with pending balance remaining");
 }
 
-export async function runAssetEpochCheck(wallet: Wallet): Promise<AssetEpochCheckResult> {
+async function reconcileSettlingEpoch(wallet: Wallet, previous: SettlingEpoch): Promise<void> {
+  const state = previous.state;
+  const epoch = state.epoch;
+  try {
+    if (state.resolvedEpoch !== epoch) {
+      const asset = await apiGetAssetAtEpoch(epoch);
+      if (asset.epoch !== epoch || asset.assetId !== BigInt(CFG.ASSET_ID)) return;
+      if (asset.isResolved) resolveOwnOrderEpoch(state);
+    }
+    if (state.resolvedEpoch === epoch) {
+      // The final position covers fills missed immediately before resolution.
+      const position = await apiGetPosition(epoch);
+      if (!applyPositionSnapshot(position, state)) return;
+      if ((await apiGetClaimable(epoch)).claimable > 0n) await apiClaim(wallet, epoch);
+      STATE.settlingEpochs.delete(epoch);
+      return;
+    }
+    const acknowledged = ORDER_INTENTS.getOutstanding().filter(
+      (i) => i.epoch === epoch && i.status === "accepted",
+    );
+    const snapshot = await apiGetPending(STATE.account, epoch);
+    if (state.resolvedEpoch === epoch) return;
+    const applied = reconcileOwnOrderSnapshot(snapshot, acknowledged, state);
+    try {
+      if (applied && isCurrentEpochExpired(state) && state.pending.size > 0)
+        await apiCancelOrder(wallet, epoch, ZeroHash);
+    } finally {
+      // A gap requires an authoritative position even if the cancel failed or orders were newer.
+      if (previous.streamSeq == null && state.resolvedEpoch !== epoch) {
+        const position = await apiGetPosition(epoch);
+        if (state.resolvedEpoch !== epoch) applyPositionSnapshot(position, state);
+      }
+    }
+  } catch (error) {
+    logger.warn(`settlement check failed for epoch ${epoch}:`, errorMessage(error));
+  }
+}
+
+export async function reconcileSettlingEpochs(wallet: Wallet): Promise<void> {
+  await Promise.all(
+    Array.from(STATE.settlingEpochs.values(), (previous) =>
+      reconcileSettlingEpoch(wallet, previous),
+    ),
+  );
+}
+
+export async function runAssetEpochCheck(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<AssetEpochCheckResult> {
   logger.info("=============runAssetEpochCheck:start============================");
   const currentAsset = await apiGetAsset();
   const result = await reconcileAssetEpoch(STATE, currentAsset, wallet, {
     getClaimable: async (epoch) => (await apiGetClaimable(epoch)).claimable,
     claim: async (claimWallet, epoch) => apiClaim(claimWallet, epoch),
-    hasPendingOrders,
-    cancelAllOrders,
+    retainUnresolvedEpoch: () => retainUnresolvedEpoch(STATE, stream?.seqId ?? null),
     refreshFairValue: () => {
       refreshFairValueFromCachedOracle();
     },
     markResolved: markFairValueStale,
   });
+  if (result.resolved) resolveOwnOrderEpoch();
+  await reconcileSettlingEpochs(wallet);
   logger.info("asset refreshed:", STATE.asset);
   logger.info("=============runAssetEpochCheck:end============================");
   return result;
 }
 
-export async function refreshPrivateState(wallet: Wallet): Promise<void> {
+export async function refreshAccountBalance(): Promise<boolean> {
+  try {
+    return applyBalanceSnapshot(STATE, await apiGetBalance());
+  } catch (error: unknown) {
+    logger.warn("account balance refresh failed:", errorMessage(error));
+    return false;
+  }
+}
+
+export async function refreshPrivateState(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<bigint | null> {
+  return measureAsync(
+    logger,
+    "private-state-refresh",
+    {
+      assetId: CFG.ASSET_ID,
+      epoch: STATE.epoch.toString(),
+    },
+    () => refreshPrivateStateImpl(wallet, stream),
+    (baseline) => ({ snapshotApplied: baseline != null }),
+  );
+}
+
+async function refreshPrivateStateImpl(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<bigint | null> {
   const epoch = STATE.epoch;
   logger.info(
     "=============refreshPrivateState:start",
@@ -234,6 +334,18 @@ export async function refreshPrivateState(wallet: Wallet): Promise<void> {
   );
 
   try {
+    const tracking = STATE.balanceTracking;
+    tracking.verified = false;
+    const revision = tracking.orderRevision;
+    const ready = () =>
+      stream != null &&
+      streamReady(stream) &&
+      Array.from(STATE.settlingEpochs.values()).every((epoch) => epoch.streamSeq != null);
+    const outstanding = ORDER_INTENTS.getOutstanding();
+    const comparable = ready() && outstanding.length === 0;
+    const acknowledged = outstanding.filter((intent) => intent.status === "accepted");
+    // Only receipts known before these requests can be reconciled against their snapshots.
+    const recovered = outstanding.filter((intent) => intent.recoveryStatus != null);
     const [pendingResp, balance, position] = await Promise.all([
       apiGetPending(wallet.address, epoch),
       apiGetBalance(),
@@ -241,75 +353,92 @@ export async function refreshPrivateState(wallet: Wallet): Promise<void> {
     ]);
 
     // Do not apply a snapshot for an epoch that changed while requests were pending.
-    if (STATE.epoch !== epoch) return;
+    if (
+      STATE.epoch !== epoch ||
+      position.epoch !== epoch ||
+      position.assetId !== BigInt(CFG.ASSET_ID)
+    )
+      return null;
 
-    applyPendingResponse(pendingResp);
-    STATE.accountBalance = protocolValueToSafeNumber(balance.balance, "account balance");
-    STATE.baseBal = protocolValueToSafeNumber(
-      balance.balance - balance.pending,
-      "available base balance",
-    );
-    STATE.invBase =
-      protocolValueToSafeNumber(position.balance, "position balance") * (position.bSide ? -1 : 1);
+    const stable = comparable && ready() && revision === tracking.orderRevision;
+    const pending = stable ? confirmedReservations(STATE) : null;
+    const expected =
+      tracking.snapshot && balance.txId != null && balance.txId >= tracking.snapshot.txId
+        ? projectedBalance(tracking)
+        : null;
+    const pendingMismatch = pending != null && pending !== balance.pending;
+    const totalMismatch = expected != null && expected !== balance.balance;
+    if (pendingMismatch || totalMismatch) {
+      logger.warn("balance reconciliation difference", {
+        txId: balance.txId?.toString(),
+        expectedBalance: expected?.toString(),
+        exchangeBalance: balance.balance.toString(),
+        expectedPending: pending?.toString(),
+        exchangePending: balance.pending.toString(),
+      });
+    }
+    const ordersApplied = reconcileOwnOrderSnapshot(pendingResp, acknowledged);
+    const balanceApplied = applyBalanceSnapshot(STATE, balance);
+    if (position.bookSeqId == null && !isEpochResolved(STATE, epoch)) return null;
+    const positionApplied = applyPositionSnapshot(position);
     logger.info("trading state refreshed:", {
       pending: STATE.pending.size,
       baseBal: STATE.baseBal,
       invBase: STATE.invBase,
     });
+    if (!balanceApplied || !ordersApplied || !positionApplied || position.bookSeqId == null)
+      return null;
+    finalizeRecoveredOrderIntents(recovered, pendingResp.seqId);
+    tracking.verified =
+      stable &&
+      balance.txId != null &&
+      position.txId != null &&
+      balance.txId >= position.txId &&
+      !pendingMismatch &&
+      !totalMismatch &&
+      projectedBalance(tracking) != null &&
+      confirmedReservations(STATE) === balance.pending;
+    return pendingResp.seqId < position.bookSeqId ? pendingResp.seqId : position.bookSeqId;
   } catch (e: unknown) {
     logger.warn("private state refresh error:", errorMessage(e));
+    return null;
   }
-
-  logger.info("=============refreshPrivateState:end============================");
 }
 
-function applyPendingResponse(pendingResp: Awaited<ReturnType<typeof apiGetPending>>): void {
-  const next = new Map<string, PendingOrder>();
-  STATE.pendingBuys.clear();
-  STATE.pendingSells.clear();
-
-  for (const [orders, side] of [
-    [pendingResp.buys ?? [], "buy"],
-    [pendingResp.sells ?? [], "sell"],
-  ] as const) {
-    for (const o of orders) {
-      const order = {
-        id: String(o.id),
-        side,
-        price: Number(o.price),
-        size: Number(o.size),
-        time: Number(o.time),
-        account: o.account,
-        epoch: BigInt(pendingResp.epoch),
-      };
-      const orderKey = getOrderKey(order);
-      if (side === "buy") STATE.pendingBuys.set(orderKey, order);
-      else STATE.pendingSells.set(orderKey, order);
-      next.set(order.id, order);
-    }
-  }
-
-  STATE.pending = next;
-}
-
-/**
- * Pausing alone leaves existing quotes resting at prices derived from the last
- * reference price. Cancel them once per stale episode; a failed cancel is
- * retried on the next call.
- */
-export async function cancelQuotesWhileStale(wallet: Wallet) {
+export async function cancelQuotesForExpiredEpoch(wallet: Wallet): Promise<void> {
+  const epoch = STATE.epoch;
+  if (!isCurrentEpochExpired(STATE) || isEpochResolved(STATE, epoch)) return;
   try {
-    if (await hasPendingOrders()) {
-      await sleep(1000);
-      await apiCancelOrder(wallet, STATE.epoch, ZeroHash);
-      logger.warn("reference price stale: cancelled resting quotes", {
-        epoch: STATE.epoch.toString(),
-      });
+    if (
+      (await hasPendingOrders(epoch)) &&
+      STATE.epoch === epoch &&
+      !isEpochResolved(STATE, epoch)
+    ) {
+      await apiCancelOrder(wallet, epoch, ZeroHash);
     }
-  } catch (e: unknown) {
-    logger.warn("reference price stale: cancel-all failed, will retry", errorMessage(e));
+  } catch (error: unknown) {
+    logger.warn("expired-epoch cancellation failed:", errorMessage(error));
+  }
+}
+
+/** Recheck for resting quotes while pricing stays stale. */
+export async function cancelQuotesWhileStale(wallet: Wallet): Promise<void> {
+  const epoch = STATE.epoch;
+  if (isEpochResolved(STATE, epoch)) return;
+  const previous = STATE.staleQuoteCheck;
+  if (previous?.epoch === epoch && nowMs() < previous.nextCheckAt) return;
+
+  const check = { epoch, nextCheckAt: Infinity };
+  STATE.staleQuoteCheck = check;
+  try {
+    if (!(await hasPendingOrders(epoch))) return;
+    if (STATE.epoch !== epoch || isEpochResolved(STATE, epoch)) return;
+    await apiCancelOrder(wallet, epoch, ZeroHash);
+    logger.warn("reference price stale: cancelled resting quotes", { epoch: epoch.toString() });
+  } catch (error: unknown) {
+    logger.warn("stale quote check or cancellation failed:", errorMessage(error));
   } finally {
-    await sleep(1000 * 2);
+    check.nextCheckAt = nowMs() + STALE_QUOTE_RETRY_MS;
   }
 }
 
@@ -344,19 +473,34 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
 }
 
 function quotePricesMoved(previous: readonly number[], current: readonly number[]): boolean {
-  // Matches the current default price tolerance in shouldCancelReplace().
-  const tolerance = PROTOCOL_TICK_SIZE * 10; // This could potentially be a config variable
+  const repriceThreshold = CFG.QUOTE_REPRICE_TICKS * PROTOCOL_TICK_SIZE;
   return (
     previous.length !== current.length ||
-    previous.some((price, index) => Math.abs(price - current[index]) > tolerance)
+    previous.some((price, index) => Math.abs(price - current[index]) >= repriceThreshold)
   );
 }
 
 async function submitQuoteGroup<T>(
+  phase: "replacements" | "cancellations" | "placements",
   instructions: readonly T[],
   submit: (instruction: T) => Promise<void>,
 ): Promise<void> {
-  const results = await Promise.allSettled(instructions.map(submit));
+  if (instructions.length === 0) return;
+
+  const results = await measureAsync(
+    logger,
+    "quote-submission-group",
+    {
+      assetId: CFG.ASSET_ID,
+      epoch: STATE.epoch.toString(),
+      phase,
+      candidates: instructions.length,
+    },
+    () => Promise.allSettled(instructions.map(submit)),
+    (settled) => ({
+      rejectedTasks: settled.filter((result) => result.status === "rejected").length,
+    }),
+  );
 
   for (const result of results) {
     if (result.status === "rejected") {
@@ -365,11 +509,110 @@ async function submitQuoteGroup<T>(
   }
 }
 
-export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "paused" | void> {
+function streamReady(stream?: PrivateStream): boolean {
+  return !stream || (!stream.disconnected && stream.seqId != null && !newerEpochObserved(stream));
+}
+
+class LocalSubmissionSkipped extends Error {}
+
+function prepareFundedOrder(intent: TrackedOrderIntent, hash: string, usingLocal: boolean): void {
+  if (intent.kind === "cancel") return;
+  if (
+    STATE.balanceTracking.requiredTxId > 0n ||
+    (usingLocal && !publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding()))
+  ) {
+    throw new LocalSubmissionSkipped("waiting for verified collateral");
+  }
+  const existing = STATE.ownOrders.orders.get(hash);
+  if (usingLocal && existing && existing.status !== "submitted")
+    throw new LocalSubmissionSkipped("order already observed");
+  if (usingLocal && !existing) {
+    const target =
+      intent.kind === "cancel-replace" ? STATE.pending.get(intent.targetOrderHash) : undefined;
+    if (additionalMargin(intent, target) > BigInt(STATE.baseBal)) {
+      throw new LocalSubmissionSkipped("insufficient available collateral");
+    }
+  }
+  prepareOwnOrder(intent, hash);
+  if (usingLocal) publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding());
+}
+
+function canContinueWhileCancelling(usingLocal: boolean, stream?: PrivateStream): boolean {
+  return (
+    usingLocal &&
+    stream != null &&
+    streamReady(stream) &&
+    STATE.balanceTracking.verified &&
+    STATE.balanceTracking.requiredTxId === 0n &&
+    Array.from(STATE.settlingEpochs.values()).every((epoch) => epoch.streamSeq != null) &&
+    !ORDER_INTENTS.getOutstanding().some(
+      (intent) =>
+        intent.assetId === CFG.ASSET_ID &&
+        intent.epoch === STATE.epoch &&
+        intent.status === "unknown",
+    ) &&
+    publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding())
+  );
+}
+
+function canPlaceWhileCancelling(intent: TrackedOrderIntent): boolean {
+  if (intent.kind !== "place" || !STATE.asset) return false;
+
+  const orders = new Map(STATE.pending);
+  for (const [id, tracked] of STATE.ownOrders.orders) {
+    if (tracked.order.epoch === STATE.epoch && tracked.status === "submitted") {
+      orders.set(id, tracked.order);
+    }
+  }
+
+  if (
+    Array.from(orders.values()).some(
+      (order) => order.side === intent.side && order.price === intent.price,
+    )
+  ) {
+    return false;
+  }
+  if (
+    ORDER_INTENTS.getOutstanding().some(
+      (other) =>
+        other !== intent &&
+        other.assetId === intent.assetId &&
+        other.epoch === intent.epoch &&
+        other.kind !== "cancel" &&
+        other.slot === intent.slot,
+    )
+  ) {
+    return false;
+  }
+
+  const { bidSize, askSize } = calculateTotalSizes(STATE.asset);
+  const allowedSize = intent.side === "buy" ? bidSize : askSize;
+  let committedSize = 0n;
+  for (const order of orders.values()) {
+    if (order.side === intent.side) committedSize += BigInt(order.size);
+  }
+  return (
+    committedSize + BigInt(intent.size) <= BigInt(allowedSize) &&
+    additionalMargin(intent) <= BigInt(Math.floor(availableCollateral()))
+  );
+}
+
+function handleLocalSkip(intent: TrackedOrderIntent, error: unknown): boolean {
+  if (!(error instanceof LocalSubmissionSkipped)) return false;
+  if (intent.expectedOrderHash) ORDER_INTENTS.markUnknown(intent);
+  else ORDER_INTENTS.markUnfulfillable(intent);
+  return true;
+}
+
+export async function runQuoteMaintenance(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<"reprice" | "paused" | void> {
   if (CFG.IS_TAKER) {
     logger.debug("quote maintenance skipped: bot is configured as taker");
     return;
   }
+  if (STATE.sharpMovePause?.epoch === STATE.epoch) return "paused";
   logger.info("=============runQuoteMaintenance:start============================");
   const book = STATE.book;
   if (!book) return;
@@ -383,13 +626,22 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
     return;
   }
 
-  await reconcileCancelReplaceIntents(wallet);
-  await reconcilePlaceIntents(wallet);
+  if (!streamReady(stream)) return "paused";
+  await reconcileQuoteIntents(wallet, stream);
+  if (!streamReady(stream) || book.epoch !== STATE.epoch) return "paused";
 
   if (!canTradeCurrentAsset(STATE)) return;
   if (shouldPauseForFairValue(book)) return "paused";
+  STATE.staleQuoteCheck = null;
 
+  const usingLocal = STATE.balanceTracking.verified;
+  if (
+    STATE.balanceTracking.requiredTxId > 0n ||
+    (usingLocal && !publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding()))
+  )
+    return "paused";
   const batchEpoch = STATE.epoch;
+  const batchInventory = STATE.invBase;
   const {
     bookMid,
     refPrice,
@@ -466,6 +718,8 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
   const checkBatch = (): "current" | "reprice" | "paused" => {
     const currentBook = STATE.book;
     if (
+      STATE.sharpMovePause?.epoch === batchEpoch ||
+      !streamReady(stream) ||
       !currentBook ||
       !canTradeCurrentAsset(STATE) ||
       STATE.epoch !== batchEpoch ||
@@ -474,6 +728,7 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
       return "paused";
     }
 
+    if (STATE.invBase !== batchInventory) return "reprice";
     const latest = calculateMakerQuotePrices(currentBook);
     if (
       quotePricesMoved(targetBidPrices, latest.calculatedTargets.bids) ||
@@ -489,8 +744,25 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
   const beforeReplacements = checkBatch();
   if (beforeReplacements !== "current") return beforeReplacements;
 
-  await submitQuoteGroup(cancelReplaces, async (instr) => {
+  STATE.makerQuoteReference =
+    hasFreshFairValue() && STATE.fairValue
+      ? { epoch: batchEpoch, price: STATE.fairValue.protocolPrice }
+      : null;
+
+  await submitQuoteGroup("replacements", cancelReplaces, async (instr) => {
     const quoteSlot = instr.quoteSlot ?? makeQuoteSlot(instr.side, instr.price);
+    if (QUOTE_COOLDOWNS.isCoolingDown({ assetId: CFG.ASSET_ID, epoch: batchEpoch, quoteSlot })) {
+      return;
+    }
+    const conflicts = ORDER_INTENTS.getOutstanding().some(
+      (intent) =>
+        intent.epoch === batchEpoch &&
+        ((intent.kind === "cancel" && intent.targetOrderHash === instr.cancelId) ||
+          (intent.kind !== "cancel" &&
+            intent.slot === quoteSlot &&
+            (intent.kind === "place" || intent.targetOrderHash !== instr.cancelId))),
+    );
+    if (conflicts) return;
     const existingReplacement = ORDER_INTENTS.getOutstanding("cancel-replace").find(
       (intent) =>
         intent.kind === "cancel-replace" &&
@@ -500,6 +772,10 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
     if (existingReplacement && existingReplacement.status !== "unknown") {
       return;
     }
+    const observedReplacement =
+      existingReplacement?.expectedOrderHash &&
+      STATE.ownOrders.orders.get(existingReplacement.expectedOrderHash);
+    if (observedReplacement && observedReplacement.status !== "submitted") return;
     if (existingReplacement && !ORDER_INTENTS.canAttempt(existingReplacement)) {
       return;
     }
@@ -522,20 +798,28 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
         price: instr.price,
         size: instr.size,
         targetOrderHash: instr.cancelId,
+        timeInForce: TimeInForce.ALO,
       });
     ORDER_INTENTS.markAttempted(intent);
     try {
-      const response = await apiCancelReplaceOrder(wallet, {
-        epoch: batchEpoch,
-        orderHash: instr.cancelId,
-        side: instr.side,
-        price: instr.price,
-        size: instr.size,
-        allOrNothing: false,
-        timeInForce: 3n,
-        nonce: intent.nonce,
-        replacementNonce: intent.replacementNonce!,
-      });
+      const response = await apiCancelReplaceOrder(
+        wallet,
+        {
+          epoch: batchEpoch,
+          orderHash: instr.cancelId,
+          side: instr.side,
+          price: instr.price,
+          size: instr.size,
+          allOrNothing: false,
+          timeInForce: TimeInForce.ALO,
+          nonce: intent.nonce,
+          replacementNonce: intent.replacementNonce!,
+        },
+        (replacementHash, requestHash) => {
+          prepareFundedOrder(intent, replacementHash, usingLocal);
+          intent.requestHash = requestHash;
+        },
+      );
       handleCancelReplaceResponse(intent, response);
       logger.info(`cancel replace`, {
         price: instr.price,
@@ -544,12 +828,18 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
         cancelId: instr.cancelId,
       });
     } catch (e: unknown) {
-      ORDER_INTENTS.markUnknown(intent);
+      if (handleLocalSkip(intent, e)) return;
+      if (!handleOrderRejectionError(intent, e)) {
+        ORDER_INTENTS.markUnknown(intent);
+      }
       logger.warn(
         `failed cancel replace cancelId: ${instr.cancelId}, price: ${instr.price}, ` +
           `size: ${instr.size}, side: ${instr.side}, error:`,
         errorMessage(e),
+        e instanceof HttpResponseError ? { status: e.status, response: e.data } : undefined,
       );
+    } finally {
+      finishIntentSubmission(intent);
     }
   });
 
@@ -557,7 +847,15 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
   if (afterReplacements !== "current") return afterReplacements;
 
   const cancels = buyCancels.concat(sellCancels);
+  const replacingTargets = new Set(
+    ORDER_INTENTS.getOutstanding("cancel-replace").flatMap((intent) =>
+      intent.kind === "cancel-replace" && intent.epoch === batchEpoch
+        ? [intent.targetOrderHash]
+        : [],
+    ),
+  );
   for (const orderHash of cancels) {
+    if (replacingTargets.has(orderHash)) continue;
     ORDER_INTENTS.getOrCreate({
       kind: "cancel",
       assetId: CFG.ASSET_ID,
@@ -567,17 +865,22 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
     });
   }
 
-  const cancellationsReady = await reconcileOrderIntents(wallet);
+  const cancellationsReady = await reconcileOrderIntents(wallet, stream);
   const afterCancellations = checkBatch();
   if (afterCancellations !== "current") return afterCancellations;
 
-  if (!cancellationsReady) {
-    logger.warn("quote maintenance paused: unresolved cancellations remain");
+  const cancellationsBlocking =
+    !cancellationsReady || cancels.some((id) => replacingTargets.has(id) && STATE.pending.has(id));
+  if (cancellationsBlocking && !canContinueWhileCancelling(usingLocal, stream)) {
+    logger.warn("quote maintenance paused: unresolved cancellations require verified state");
     return;
   }
 
   const newOrders = buyNewOrders.concat(sellNewOrders);
-  await submitQuoteGroup(newOrders, async (instr) => {
+  const occupiedSlots = new Set(
+    Array.from(STATE.pending.values(), (order) => makeQuoteSlot(order.side, order.price)),
+  );
+  await submitQuoteGroup("placements", newOrders, async (instr) => {
     const slot = instr.quoteSlot ?? makeQuoteSlot(instr.side, instr.price);
     if (
       QUOTE_COOLDOWNS.isCoolingDown({
@@ -588,6 +891,13 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
     ) {
       return;
     }
+    if (
+      occupiedSlots.has(slot) ||
+      ORDER_INTENTS.getOutstanding("cancel-replace").some(
+        (intent) => intent.epoch === batchEpoch && intent.slot === slot,
+      )
+    )
+      return;
     const existingPlace = ORDER_INTENTS.getOutstanding("place").find(
       (candidate) =>
         candidate.kind === "place" && candidate.epoch === batchEpoch && candidate.slot === slot,
@@ -616,27 +926,50 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
         side: instr.side,
         price: instr.price,
         size: instr.size,
-        timeInForce: 3n,
+        timeInForce: TimeInForce.ALO,
       });
     if (intent.kind !== "place") return;
     ORDER_INTENTS.markAttempted(intent);
     try {
-      const response = await apiSendOrder(wallet, {
-        epoch: batchEpoch,
-        side: intent.side,
-        price: intent.price,
-        size: intent.size,
-        tif: 3n,
-        nonce: intent.nonce,
-      });
+      const response = await apiSendOrder(
+        wallet,
+        {
+          epoch: batchEpoch,
+          side: intent.side,
+          price: intent.price,
+          size: intent.size,
+          tif: TimeInForce.ALO,
+          nonce: intent.nonce,
+        },
+        (orderHash) => {
+          if (
+            cancellationsBlocking &&
+            (checkBatch() !== "current" ||
+              !canContinueWhileCancelling(usingLocal, stream) ||
+              !canPlaceWhileCancelling(intent))
+          ) {
+            throw new LocalSubmissionSkipped(
+              "quote conflicts with pending cancellations or exceeds available capacity",
+            );
+          }
+          prepareFundedOrder(intent, orderHash, usingLocal);
+          intent.requestHash = orderHash;
+        },
+      );
       handlePlaceOrderResponse(intent, response);
       logger.info("placed order", { price: instr.price, size: instr.size, side: instr.side });
     } catch (e: unknown) {
-      ORDER_INTENTS.markUnknown(intent);
+      if (handleLocalSkip(intent, e)) return;
+      if (!handleOrderRejectionError(intent, e)) {
+        ORDER_INTENTS.markUnknown(intent);
+      }
       logger.warn(
         `failed to place order price: ${instr.price}, size: ${instr.size}, side: ${instr.side}, error:`,
         errorMessage(e),
+        e instanceof HttpResponseError ? { status: e.status, response: e.data } : undefined,
       );
+    } finally {
+      finishIntentSubmission(intent);
     }
   });
 
@@ -650,174 +983,230 @@ export async function runQuoteMaintenance(wallet: Wallet): Promise<"reprice" | "
   );
 }
 
-/**
- * Verifies that every outstanding ordinary cancellation has reached a
- * terminal target-order state before passive orders are placed. A target that
- * disappeared from pending orders is considered complete: it was canceled or
- * filled before the cancellation could finish.
- */
-export async function reconcileOrderIntents(wallet: Wallet): Promise<boolean> {
-  const cancellations = ORDER_INTENTS.getOutstanding("cancel");
-  if (cancellations.length === 0) return true;
-
-  const pendingByEpoch = new Map<string, Set<string>>();
-  for (const intent of cancellations) {
-    const epochKey = intent.epoch.toString();
-    if (pendingByEpoch.has(epochKey)) continue;
+/** Current-epoch callers with a synchronized stream read the live map, including across POST awaits. */
+async function pendingViews(wallet: Wallet, intents: TrackedOrderIntent[], stream?: PrivateStream) {
+  const views = new Map<bigint, Pick<Set<string>, "has">>();
+  for (const epoch of new Set(intents.map((intent) => intent.epoch))) {
+    if (stream && epoch === STATE.epoch) {
+      if (streamReady(stream)) views.set(epoch, STATE.pending);
+      continue;
+    }
     try {
-      const pending = await apiGetPending(wallet.address, intent.epoch);
-      pendingByEpoch.set(
-        epochKey,
-        new Set([
-          ...pending.buys.map((order) => order.id),
-          ...pending.sells.map((order) => order.id),
-        ]),
-      );
-    } catch (e: unknown) {
-      logger.warn(`unable to reconcile cancellations for epoch ${epochKey}:`, errorMessage(e));
-      return false;
+      const snapshot = await apiGetPending(wallet.address, epoch);
+      views.set(epoch, new Set([...snapshot.buys, ...snapshot.sells].map((order) => order.id)));
+    } catch (error) {
+      logger.warn(`unable to reconcile pending orders for epoch ${epoch}:`, errorMessage(error));
     }
   }
+  return views;
+}
 
-  let attemptedCancellation = false;
-
-  await submitQuoteGroup(cancellations, async (intent) => {
-    if (intent.kind !== "cancel") return;
-    const pending = pendingByEpoch.get(intent.epoch.toString());
-    if (pending?.has(intent.targetOrderHash)) {
-      if (!ORDER_INTENTS.canAttempt(intent)) return;
-      attemptedCancellation = true;
-      ORDER_INTENTS.markAttempted(intent);
-      try {
-        const response = await apiCancelOrder(
-          wallet,
-          intent.epoch,
-          intent.targetOrderHash,
-          intent.nonce,
-        );
-        handleCancelResponse(intent, response);
-        logger.info("cancellation submitted", {
-          id: intent.targetOrderHash,
-          attempt: intent.attempts,
-        });
-      } catch (e: unknown) {
-        ORDER_INTENTS.markUnknown(intent);
-        logger.warn(`failed to cancel id: ${intent.targetOrderHash}, error:`, errorMessage(e));
-      }
+/** Apply saved receipts only after all private snapshots have been accepted. */
+function finalizeRecoveredOrderIntents(intents: TrackedOrderIntent[], seqId: bigint): void {
+  for (const intent of intents) {
+    const result = intent.recoveryStatus;
+    if (
+      !result ||
+      intent.status !== "unknown" ||
+      intent.epoch !== STATE.epoch ||
+      !ORDER_INTENTS.awaitsConfirmation(intent)
+    )
+      continue;
+    const replacementPresent =
+      intent.expectedOrderHash != null && STATE.pending.has(intent.expectedOrderHash);
+    const targetPresent = intent.kind !== "place" && STATE.pending.has(intent.targetOrderHash);
+    const order = intent.kind === "place" ? result.order : result.replacementOrder;
+    if (
+      replacementPresent &&
+      order &&
+      ["filled", "cancelled", "expired", "rejected"].includes(order.status)
+    )
+      continue;
+    let outcome: IntentOutcome;
+    if (intent.kind === "place") {
+      if (result.outcome === "accepted") outcome = "order-accepted";
+      else if (result.outcome === "rejected" && !replacementPresent) outcome = "order-rejected";
+      else continue;
+    } else if (intent.kind === "cancel") {
+      if (result.outcome === "cancelled" && !targetPresent) outcome = "cancel-succeeded";
+      else if (result.outcome === "cancel-failed") outcome = "cancel-failed";
+      else continue;
     } else {
+      if (result.outcome === "replaced" && !targetPresent) outcome = "cancel-replace-succeeded";
+      else if (
+        result.outcome === "cancelled-replacement-rejected" &&
+        !targetPresent &&
+        !replacementPresent
+      )
+        outcome = "cancel-succeeded-replacement-failed";
+      else if (result.outcome === "cancel-replace-failed" && !replacementPresent)
+        outcome = "replacement-failed";
+      else continue;
+    }
+
+    if (outcome === "order-rejected") {
+      handlePlaceOrderResponse(intent, { data: { status: "REJECTED", reason: result.reason } });
+    } else if (
+      outcome === "replacement-failed" ||
+      outcome === "cancel-succeeded-replacement-failed"
+    ) {
+      handleCancelReplaceResponse(intent, {
+        data: {
+          status:
+            outcome === "replacement-failed"
+              ? "REPLACEMENT_FAILED"
+              : "CANCEL_COMMITTED_REPLACEMENT_FAILED",
+          reason: result.reason,
+        },
+      });
+    } else ORDER_INTENTS.markCompleted(intent, outcome);
+
+    finishIntentSubmission(intent);
+    const tracked =
+      intent.expectedOrderHash && STATE.ownOrders.orders.get(intent.expectedOrderHash);
+    if (tracked && tracked.status === "submitted" && !replacementPresent) {
+      // The completed request predates the snapshot: this order is no longer resting.
+      tracked.status = "closed";
+      tracked.order = { ...tracked.order, size: 0 };
+      tracked.seqId = seqId;
+      STATE.balanceTracking.orderRevision++;
+    }
+  }
+}
+
+/** Save definitive request results; account reconciliation applies them separately. */
+export async function recoverUnknownOrderIntents(): Promise<boolean> {
+  const intents = ORDER_INTENTS.getOutstanding().filter((intent) => intent.status === "unknown");
+  await Promise.all(
+    intents.map(async (intent) => {
+      if (intent.recoveryStatus || nowMs() < intent.nextRecoveryAt) return;
+      const hash =
+        intent.requestHash ?? (intent.kind === "place" ? intent.expectedOrderHash : null);
+      if (!hash) return;
+      intent.nextRecoveryAt = nowMs() + 1_000;
+      try {
+        const status = await apiGetOrderStatus(hash);
+        // The stream may have confirmed or completed this intent during the request.
+        if (intent.status !== "unknown" || !ORDER_INTENTS.awaitsConfirmation(intent)) return;
+        const kind =
+          intent.kind === "place"
+            ? "placement"
+            : intent.kind === "cancel"
+              ? "cancellation"
+              : "cancel-replace";
+        if (
+          status.processingStatus === "completed" &&
+          status.kind === kind &&
+          status.outcome != null
+        ) {
+          intent.recoveryStatus = status;
+        }
+      } catch (error) {
+        logger.warn(`unable to recover order request ${hash}:`, errorMessage(error));
+      } finally {
+        intent.nextRecoveryAt = nowMs() + 1_000;
+      }
+    }),
+  );
+  return intents.some(
+    (intent) =>
+      intent.status === "unknown" &&
+      ORDER_INTENTS.awaitsConfirmation(intent) &&
+      intent.recoveryStatus != null,
+  );
+}
+
+export async function reconcileOrderIntents(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<boolean> {
+  const cancellations = ORDER_INTENTS.getOutstanding("cancel").filter(
+    (intent) => !STATE.settlingEpochs.has(intent.epoch),
+  );
+  if (cancellations.length === 0) return true;
+  const epoch = STATE.epoch;
+  const views = await pendingViews(wallet, cancellations, stream);
+  if (
+    !streamReady(stream) ||
+    STATE.epoch !== epoch ||
+    cancellations.some((i) => !views.has(i.epoch))
+  )
+    return false;
+
+  const remoteAttempts = new Set<bigint>();
+  await submitQuoteGroup("cancellations", cancellations, async (intent) => {
+    if (intent.kind !== "cancel") return;
+    if (!views.get(intent.epoch)!.has(intent.targetOrderHash)) {
       ORDER_INTENTS.markCompleted(intent);
+      return;
+    }
+    if (!ORDER_INTENTS.canAttempt(intent)) return;
+    if (!stream || intent.epoch !== epoch) remoteAttempts.add(intent.epoch);
+    ORDER_INTENTS.markAttempted(intent);
+    try {
+      const response = await apiCancelOrder(
+        wallet,
+        intent.epoch,
+        intent.targetOrderHash,
+        intent.nonce,
+        (requestHash) => {
+          intent.requestHash = requestHash;
+        },
+      );
+      handleCancelResponse(intent, response);
+      logger.info("cancellation submitted", {
+        id: intent.targetOrderHash,
+        attempt: intent.attempts,
+      });
+    } catch (error) {
+      ORDER_INTENTS.markUnknown(intent);
+      logger.warn(
+        `failed to cancel id: ${intent.targetOrderHash}, error:`,
+        errorMessage(error),
+        error instanceof HttpResponseError
+          ? { status: error.status, response: error.data }
+          : undefined,
+      );
     }
   });
 
-  // Re-read pending state after submitting cancellations. This prevents new
-  // orders from being placed merely because the cancellation request was
-  // accepted while the old order was still active.
-  const remaining = ORDER_INTENTS.getOutstanding("cancel");
-  if (remaining.length === 0) return true;
-  if (!attemptedCancellation) return false;
-
-  const verificationByEpoch = new Map<string, Set<string>>();
-
-  for (const intent of remaining) {
+  // Re-read only remote epochs that received a POST. The current epoch's map is live.
+  const remote = cancellations.filter((intent) => remoteAttempts.has(intent.epoch));
+  const verified = remote.length ? await pendingViews(wallet, remote) : views;
+  if (!streamReady(stream) || STATE.epoch !== epoch) return false;
+  let ready = true;
+  for (const intent of cancellations) {
     if (intent.kind !== "cancel") continue;
-    const epochKey = intent.epoch.toString();
-    try {
-      let pendingIds = verificationByEpoch.get(epochKey);
-      if (!pendingIds) {
-        const result = await apiGetPending(wallet.address, intent.epoch);
-        pendingIds = new Set([
-          ...result.buys.map((order) => order.id),
-          ...result.sells.map((order) => order.id),
-        ]);
-        verificationByEpoch.set(epochKey, pendingIds);
-      }
-      const stillPending = pendingIds?.has(intent.targetOrderHash) ?? false;
-      if (!stillPending) ORDER_INTENTS.markCompleted(intent);
-    } catch (e: unknown) {
-      logger.warn(`unable to verify cancellation ${intent.targetOrderHash}:`, errorMessage(e));
-    }
+    const pending = (remoteAttempts.has(intent.epoch) ? verified : views).get(intent.epoch);
+    if (pending?.has(intent.targetOrderHash) === false) ORDER_INTENTS.markCompleted(intent);
+    else ready = false;
   }
-
-  return ORDER_INTENTS.getOutstanding("cancel").length === 0;
+  return ready;
 }
 
-/**
- * Passive orders do not need to reserve a quote slot forever after the API has
- * accepted them. Once the pending snapshot has observed the request hash, the
- * request is no longer retryable. If an accepted order is absent, it has also
- * reached a terminal state from the bot's perspective (filled, canceled, or
- * otherwise removed by the relayer).
- *
- * Unknown requests are kept retryable when they are absent because the bot
- * still does not know whether the original submission reached the relayer.
- */
-export async function reconcilePlaceIntents(wallet: Wallet): Promise<void> {
-  const places = ORDER_INTENTS.getOutstanding("place").filter(
-    (intent) => intent.kind === "place" && intent.timeInForce !== TimeInForce.IOC,
+/** Current-epoch intents are settled by the stream and its sequence-aware recovery snapshot. */
+async function reconcileQuoteIntents(wallet: Wallet, stream?: PrivateStream): Promise<void> {
+  const intents = ORDER_INTENTS.getOutstanding().filter(
+    (intent) =>
+      intent.kind !== "cancel" &&
+      intent.timeInForce !== TimeInForce.IOC &&
+      !STATE.settlingEpochs.has(intent.epoch) &&
+      (!stream || intent.epoch !== STATE.epoch),
   );
-  if (places.length === 0) return;
-
-  const pendingByEpoch = new Map<string, Set<string>>();
-  for (const intent of places) {
-    const epochKey = intent.epoch.toString();
-    if (pendingByEpoch.has(epochKey)) continue;
-    try {
-      const pending = await apiGetPending(wallet.address, intent.epoch);
-      pendingByEpoch.set(
-        epochKey,
-        new Set([
-          ...pending.buys.map((order) => order.id),
-          ...pending.sells.map((order) => order.id),
-        ]),
-      );
-      if (intent.epoch === STATE.epoch) applyPendingResponse(pending);
-    } catch (e: unknown) {
-      logger.warn(`unable to reconcile passive orders for epoch ${epochKey}:`, errorMessage(e));
-    }
-  }
-
-  for (const intent of places) {
-    if (intent.kind !== "place") continue;
-    const pending = pendingByEpoch.get(intent.epoch.toString());
-    const requestIsPending = intent.requestHash != null && pending?.has(intent.requestHash);
-    if (intent.status === "accepted" || requestIsPending) {
-      ORDER_INTENTS.markCompleted(intent);
-    }
-  }
-}
-
-/**
- * A target order may have one unresolved cancel-replace at a time. Once the
- * target disappears from pending orders, the cancel leg has reached a terminal
- * state and a later quote pass may plan a new replacement if needed.
- */
-export async function reconcileCancelReplaceIntents(wallet: Wallet): Promise<void> {
-  const replacements = ORDER_INTENTS.getOutstanding("cancel-replace");
-  const pendingByEpoch = new Map<string, Set<string>>();
-
-  for (const intent of replacements) {
-    if (intent.kind !== "cancel-replace") continue;
-    const epochKey = intent.epoch.toString();
-    if (pendingByEpoch.has(epochKey)) continue;
-    try {
-      const pending = await apiGetPending(wallet.address, intent.epoch);
-      pendingByEpoch.set(
-        epochKey,
-        new Set([
-          ...pending.buys.map((order) => order.id),
-          ...pending.sells.map((order) => order.id),
-        ]),
-      );
-      if (intent.epoch === STATE.epoch) applyPendingResponse(pending);
-    } catch (e: unknown) {
-      logger.warn(`unable to reconcile cancel-replaces for epoch ${epochKey}:`, errorMessage(e));
-    }
-  }
-
-  for (const intent of replacements) {
-    if (intent.kind !== "cancel-replace") continue;
-    const pending = pendingByEpoch.get(intent.epoch.toString());
-    if (pending && !pending.has(intent.targetOrderHash)) {
+  if (!intents.length) return;
+  const views = await pendingViews(wallet, intents);
+  for (const intent of intents) {
+    const view = views.get(intent.epoch);
+    if (!view) continue;
+    if (intent.kind === "place") {
+      const hash = intent.expectedOrderHash ?? intent.requestHash;
+      if (hash && view.has(hash)) ORDER_INTENTS.markCompleted(intent);
+    } else if (
+      intent.kind === "cancel-replace" &&
+      !view.has(intent.targetOrderHash) &&
+      intent.expectedOrderHash &&
+      view.has(intent.expectedOrderHash)
+    ) {
       ORDER_INTENTS.markCompleted(intent);
     }
   }
@@ -834,11 +1223,18 @@ export async function runAggression(wallet: Wallet) {
     logger.info("aggression skipped: current asset is unavailable or resolved");
     return;
   }
+  if (STATE.aggressionBlockedEpoch === STATE.epoch) return;
   if (shouldPauseForAggression(book)) {
     logger.info("aggression skipped: reference price is stale or unavailable");
     return;
   }
 
+  const usingLocal = STATE.balanceTracking.verified;
+  if (
+    STATE.balanceTracking.requiredTxId > 0n ||
+    (usingLocal && !publishLocalBalance(STATE, ORDER_INTENTS.getOutstanding()))
+  )
+    return;
   const currTime = nowMs();
   const tradeDelay = jitter(CFG.AGGRESS_MS, CFG.AGGRESS_JITTER_MS);
   const msSinceLastTrade = currTime - STATE.lastTradeTime;
@@ -947,26 +1343,34 @@ export async function runAggression(wallet: Wallet) {
     "reference:",
     refPrice,
   );
+  const intent = ORDER_INTENTS.getOrCreate({
+    kind: "place",
+    assetId: CFG.ASSET_ID,
+    epoch: STATE.epoch,
+    slot: `aggression-${side}`,
+    side,
+    price: aggressivePrice,
+    size: tradeQty,
+    timeInForce: TimeInForce.IOC,
+  });
+  if (!ORDER_INTENTS.canAttempt(intent)) return;
   try {
-    const intent = ORDER_INTENTS.getOrCreate({
-      kind: "place",
-      assetId: CFG.ASSET_ID,
-      epoch: STATE.epoch,
-      slot: `aggression-${side}`,
-      side,
-      price: aggressivePrice,
-      size: tradeQty,
-      timeInForce: TimeInForce.IOC,
-    });
     ORDER_INTENTS.markAttempted(intent);
-    const resp = await apiSendOrder(wallet, {
-      epoch: STATE.epoch,
-      side,
-      price: aggressivePrice,
-      size: tradeQty,
-      tif: TimeInForce.IOC,
-      nonce: intent.nonce,
-    });
+    const resp = await apiSendOrder(
+      wallet,
+      {
+        epoch: STATE.epoch,
+        side,
+        price: aggressivePrice,
+        size: tradeQty,
+        tif: TimeInForce.IOC,
+        nonce: intent.nonce,
+      },
+      (orderHash) => {
+        prepareFundedOrder(intent, orderHash, usingLocal);
+        intent.requestHash = orderHash;
+      },
+    );
     handlePlaceOrderResponse(intent, resp);
     logger.info("aggressed", {
       side,
@@ -977,27 +1381,17 @@ export async function runAggression(wallet: Wallet) {
     });
 
     const balance = await apiGetBalance();
-    STATE.baseBal = protocolValueToSafeNumber(
-      balance.balance - balance.pending,
-      "available base balance",
-    );
-    if (resp.data) {
-      const responseData = resp.data as
-        { status?: string; filled?: string | number | bigint } | undefined;
-      if (responseData?.status === "FILLED" || responseData?.status === "PARTIALLY_FILLED") {
-        const tradeQty = protocolValueToSafeNumber(
-          BigInt(responseData.filled ?? 0),
-          "aggression fill",
-        );
-        if (side === "buy") {
-          STATE.invBase += tradeQty;
-        } else {
-          STATE.invBase -= tradeQty;
-        }
-      }
-    }
+    applyBalanceSnapshot(STATE, balance);
   } catch (e: unknown) {
-    logger.warn("aggression error:", errorMessage(e));
+    if (handleLocalSkip(intent, e)) return;
+    if (!handleOrderRejectionError(intent, e)) ORDER_INTENTS.markUnknown(intent);
+    logger.warn(
+      "aggression error:",
+      errorMessage(e),
+      e instanceof HttpResponseError ? { status: e.status, response: e.data } : undefined,
+    );
+  } finally {
+    finishIntentSubmission(intent);
   }
 
   logger.info("========================runAggression:end==========================");

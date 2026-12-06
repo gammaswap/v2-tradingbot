@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createBotContext, runWithBotContext } from "../src/runtime/context.js";
 import { planOrders } from "../src/runtime/orderPlanner.js";
 import type { PendingOrder } from "../src/utils/types.js";
 
@@ -52,6 +53,42 @@ describe("order planning", () => {
         quoteSlot: "buy:500000",
       },
     ]);
+  });
+
+  it.each([
+    [391_000, 0],
+    [409_000, 0],
+    [390_000, 1],
+    [410_000, 1],
+  ])("plans %i as a target with %i replacements", (target, count) => {
+    const result = planOrders([order("one", "buy")], [target], [1_000_000], "buy", 10_000_000);
+    expect(result.cancelReplaces).toHaveLength(count);
+  });
+
+  it("uses the bot's configured two-cent threshold", () => {
+    runWithBotContext(createBotContext({ QUOTE_REPRICE_TICKS: 20 }), () => {
+      const resting = [order("one", "buy")];
+      expect(
+        planOrders(resting, [419_000], [1_000_000], "buy", 10_000_000).cancelReplaces,
+      ).toHaveLength(0);
+      expect(
+        planOrders(resting, [420_000], [1_000_000], "buy", 10_000_000).cancelReplaces,
+      ).toHaveLength(1);
+    });
+  });
+
+  it.each([
+    [undefined, 40, 0],
+    [undefined, 39, 1],
+    [20, 69, 0],
+    [20, 70, 1],
+  ] as const)("uses size threshold %s for target %i", (units, target, count) => {
+    const context = createBotContext(units === undefined ? {} : { QUOTE_RESIZE_UNITS: units });
+    runWithBotContext(context, () => {
+      const resting = { ...order("one", "buy"), size: 50_000_000 };
+      const plan = planOrders([resting], [resting.price], [target * 1_000_000], "buy", 100_000_000);
+      expect(plan.cancelReplaces).toHaveLength(count);
+    });
   });
 
   it("uses sell-side margin when adding sell orders", () => {

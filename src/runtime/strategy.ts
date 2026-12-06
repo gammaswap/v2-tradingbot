@@ -99,18 +99,17 @@ export function shouldPauseForAggression(book: BookSnapshot | null = STATE.book)
 }
 
 export function shouldCancelReplace(
-  o: PendingOrder,
+  order: PendingOrder,
   newPrice: number,
   newSize: number,
-  tolTicks: number = 1,
 ): boolean {
-  const tol = PROTOCOL_TICK_SIZE * tolTicks + 1; //1e-12;
-  const tolSize = 10000 * 1000; // 10 USD = $0.01 x 1000
-  if (Math.abs(o.price - newPrice) <= tol && Math.abs(o.size - newSize) <= tolSize) {
-    return false;
-  }
+  const repriceThreshold = CFG.QUOTE_REPRICE_TICKS * PROTOCOL_TICK_SIZE;
+  const sizeThreshold = CFG.QUOTE_RESIZE_UNITS * PROTOCOL_LOT_SIZE;
 
-  return true;
+  return (
+    Math.abs(order.price - newPrice) >= repriceThreshold ||
+    Math.abs(order.size - newSize) >= sizeThreshold
+  );
 }
 
 export function referencePrice(

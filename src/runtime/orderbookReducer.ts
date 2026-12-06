@@ -29,6 +29,8 @@ export type LocalOrderBookState = {
   asksByPrice: TreeMap<number, MutablePriceLevel>;
   buffered: WebSocketMarketUpdate[];
   needsResync: boolean;
+  closed: boolean;
+  resyncVersion: number;
 };
 
 export type MarketApplyResult =
@@ -45,10 +47,24 @@ export function createLocalOrderBookState(assetId: bigint): LocalOrderBookState 
     asksByPrice: new TreeMap([], { comparator: (a, b) => a - b }),
     buffered: [],
     needsResync: false,
+    closed: false,
+    resyncVersion: 0,
   };
 }
 
+export function closeOrderBook(state: LocalOrderBookState): void {
+  if (!state.closed) state.resyncVersion += 1;
+  state.closed = true;
+  state.needsResync = false;
+  state.orders.clear();
+  state.bidsByPrice.clear();
+  state.asksByPrice.clear();
+  state.buffered = [];
+}
+
 export function installBookSnapshot(state: LocalOrderBookState, snapshot: BookSnapshot): boolean {
+  const sameBook = state.assetId === snapshot.assetId && state.epoch === snapshot.epoch;
+  state.closed = sameBook && state.closed;
   state.assetId = snapshot.assetId;
   state.epoch = snapshot.epoch;
   state.seqId = snapshot.seqId;
@@ -57,6 +73,13 @@ export function installBookSnapshot(state: LocalOrderBookState, snapshot: BookSn
   state.bidsByPrice.clear();
   state.asksByPrice.clear();
   state.needsResync = false;
+
+  // Retirement may reset the snapshot sequence to zero. Never reopen a
+  // resolved epoch or replay its old buffered events against that snapshot.
+  if (state.closed) {
+    state.buffered = [];
+    return true;
+  }
 
   for (const level of snapshot.bids) addSnapshotOrders(state, level.orders, "buy");
   for (const level of snapshot.asks) addSnapshotOrders(state, level.orders, "sell");
@@ -68,6 +91,7 @@ export function installBookSnapshot(state: LocalOrderBookState, snapshot: BookSn
   state.buffered = [];
 
   for (const update of buffered) {
+    if (state.closed) break;
     const result = applyMarketUpdate(state, update);
     if (result === "buffered" || result === "invalid") return false;
   }
@@ -81,6 +105,15 @@ export function applyMarketUpdate(
 ): MarketApplyResult {
   if (update.assetId !== state.assetId) return "ignored";
   if (state.epoch != null && update.epoch !== state.epoch) return "ignored-epoch";
+  if (state.closed) return "ignored";
+
+  if (update.type === "resolution") {
+    // Resolution is terminal even if earlier book messages were missed.
+    closeOrderBook(state);
+    state.seqId = update.seqId;
+    state.ts = BigInt(Date.now());
+    return "applied";
+  }
 
   if (state.seqId == null || state.needsResync) {
     logger.warn("[buffered] state.seqId:", state.seqId, "state.needsResync:", state.needsResync);
@@ -148,13 +181,6 @@ function applyPayload(state: LocalOrderBookState, update: WebSocketMarketUpdate)
   if (update.type === "order") return applyOrder(state, update);
   if (update.type === "trade") return applyTrade(state, update);
   if (update.type === "cancel") return applyCancel(state, update);
-
-  if (update.type === "resolution") {
-    state.orders.clear();
-    state.bidsByPrice.clear();
-    state.asksByPrice.clear();
-    return true;
-  }
 
   return false;
 }

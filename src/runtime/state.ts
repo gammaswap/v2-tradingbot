@@ -1,6 +1,8 @@
+import type { BalanceTracking } from "./accountBalance.js";
 import { CFG } from "../config/config.js";
 import { decodeAssetId, getSymbolIdFromAssetId } from "../utils/assetIdUtils.js";
 import type { Asset, BookSnapshot, PendingOrder, OrderKey } from "../utils/types.js";
+import type { OwnOrderTrackingState } from "./ownOrders.js";
 import { TreeMap } from "data-structure-typed";
 
 function compareSellOrderKeys(a: OrderKey, b: OrderKey): number {
@@ -30,7 +32,38 @@ function compareBuyOrderKeys(a: OrderKey, b: OrderKey): number {
   return a.id.localeCompare(b.id);
 }
 
+export type EpochOrderState = Pick<
+  RuntimeState,
+  | "epoch"
+  | "pending"
+  | "pendingBuys"
+  | "pendingSells"
+  | "ownOrders"
+  | "invBase"
+  | "inventorySeq"
+  | "lastTradeTime"
+  | "asset"
+  | "resolvedEpoch"
+  | "expiredEpoch"
+>;
+export type SettlingEpoch = { state: EpochOrderState; streamSeq: bigint | null };
+
+export type SharpMovePause = {
+  epoch: bigint;
+  quietAnchorPrice: number;
+  quietUntil: number;
+  sweepInFlight: boolean;
+  needsSweep: boolean;
+  nextSweepAt: number;
+  sweepCount: number;
+  nextVerificationAt: number;
+};
+
 export type RuntimeState = {
+  makerQuoteReference: { epoch: bigint; price: number } | null;
+  staleQuoteCheck: { epoch: bigint; nextCheckAt: number } | null;
+  sharpMovePause: SharpMovePause | null;
+  settlingEpochs: Map<bigint, SettlingEpoch>;
   asset: Asset | null;
   periodLength: number | null;
   book: BookSnapshot | null;
@@ -39,9 +72,15 @@ export type RuntimeState = {
   pendingBuys: TreeMap<OrderKey, PendingOrder>;
   pendingSells: TreeMap<OrderKey, PendingOrder>;
   localOrderTs: Map<string, number>;
+  ownOrders: OwnOrderTrackingState;
+  balanceTracking: BalanceTracking;
   accountBalance: number;
   baseBal: number;
   invBase: number;
+  inventorySeq: { epoch: bigint; seqId: bigint } | null;
+  resolvedEpoch: bigint | null;
+  expiredEpoch: bigint | null;
+  aggressionBlockedEpoch: bigint | null;
   epoch: bigint;
   lastMid: number;
   quoteModel: {
@@ -76,22 +115,67 @@ export type RuntimeState = {
   lastTradeTime: number;
 };
 
+function emptyOrderState(): Pick<
+  EpochOrderState,
+  "pending" | "pendingBuys" | "pendingSells" | "ownOrders" | "invBase" | "inventorySeq"
+> {
+  return {
+    pending: new Map(),
+    pendingBuys: new TreeMap([], { comparator: compareBuyOrderKeys }),
+    pendingSells: new TreeMap([], { comparator: compareSellOrderKeys }),
+    ownOrders: { epoch: null, seqId: null, orders: new Map() },
+    invBase: 0,
+    inventorySeq: null,
+  };
+}
+
+export function retainUnresolvedEpoch(state: RuntimeState, streamSeq: bigint | null): void {
+  state.settlingEpochs.set(state.epoch, {
+    streamSeq,
+    state: {
+      epoch: state.epoch,
+      asset: state.asset,
+      resolvedEpoch: state.resolvedEpoch,
+      expiredEpoch: state.expiredEpoch,
+      pending: state.pending,
+      pendingBuys: state.pendingBuys,
+      pendingSells: state.pendingSells,
+      ownOrders: state.ownOrders,
+      invBase: state.invBase,
+      inventorySeq: state.inventorySeq,
+      lastTradeTime: state.lastTradeTime,
+    },
+  });
+  Object.assign(state, emptyOrderState());
+}
+
 export function createInitialState(config = CFG): RuntimeState {
   return {
+    ...emptyOrderState(),
+    settlingEpochs: new Map(),
     asset: null,
     periodLength: null,
     book: null,
     bookUpdatedAtMs: 0,
-    pending: new Map(),
-    pendingBuys: new TreeMap([], { comparator: compareBuyOrderKeys }),
-    pendingSells: new TreeMap([], { comparator: compareSellOrderKeys }),
     localOrderTs: new Map(),
+    balanceTracking: {
+      snapshot: null,
+      requiredTxId: 0n,
+      snapshotUsable: false,
+      verified: false,
+      orderRevision: 0,
+    },
     accountBalance: 0,
     baseBal: 0,
-    invBase: 0,
+    resolvedEpoch: null,
+    expiredEpoch: null,
+    aggressionBlockedEpoch: null,
     epoch: 0n,
     lastMid: config.AGGRESSION_CENTER_PRICE,
     quoteModel: null,
+    makerQuoteReference: null,
+    staleQuoteCheck: null,
+    sharpMovePause: null,
     fairValue: null,
     oracle: {
       symbolId: "",

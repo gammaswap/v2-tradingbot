@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { NonceManager } from "@gammaswap/v2-exchange-sdk";
 import {
   InMemoryOrderIntentStore,
@@ -36,7 +36,7 @@ describe("order intent idempotency", () => {
     expect(makeOrderIntentId(input)).not.toBe(makeOrderIntentId({ ...input, side: "sell" }));
   });
 
-  it("tracks ambiguous submissions for retry with the same nonce", () => {
+  it("tracks ambiguous submissions for recovery with the same nonce", () => {
     const manager = new OrderIntentManager(
       new InMemoryOrderIntentStore(),
       new NonceManager({ initialTimestampMs: 1_700_000_000_000n, now: () => 1_700_000_000_000 }),
@@ -50,7 +50,44 @@ describe("order intent idempotency", () => {
     expect(retry.status).toBe("unknown");
     expect(retry.nonce).toBe(intent.nonce);
     expect(retry.attempts).toBe(1);
+    expect(manager.canAttempt(retry, intent.nextRetryAt + 60_000)).toBe(false);
   });
+
+  it.each(["place", "cancel", "cancel-replace"] as const)(
+    "preserves the first recovery deadline and saved status for an unknown %s",
+    (kind) => {
+      const manager = new OrderIntentManager();
+      const intent = manager.getOrCreate({ ...input, kind, targetOrderHash: "0xold" });
+      expect(intent.nextRecoveryAt).toBe(0);
+      expect(intent.recoveryStatus).toBeNull();
+      expect(manager.canAttempt(intent)).toBe(true);
+
+      const clock = vi.spyOn(Date, "now").mockReturnValue(10_000);
+      try {
+        manager.markAttempted(intent);
+        manager.markUnknown(intent, "0xrequest");
+        expect(intent.nextRecoveryAt).toBe(11_000);
+        expect(manager.canAttempt(intent, 60_000)).toBe(false);
+
+        intent.recoveryStatus = {
+          hash: "0xrequest",
+          kind: kind === "place" ? "placement" : kind === "cancel" ? "cancellation" : kind,
+          processingStatus: "completed",
+          outcome: "rejected",
+        };
+        const savedStatus = intent.recoveryStatus;
+        clock.mockReturnValue(20_000);
+        manager.markUnknown(intent);
+
+        expect(intent.nextRecoveryAt).toBe(11_000);
+        expect(intent.requestHash).toBe("0xrequest");
+        expect(manager.getOrCreate({ ...input, kind, targetOrderHash: "0xold" })).toBe(intent);
+        expect(intent.recoveryStatus).toBe(savedStatus);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it("allocates a second nonce for cancel-replace", () => {
     const manager = new OrderIntentManager(

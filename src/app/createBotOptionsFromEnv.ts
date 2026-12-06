@@ -41,6 +41,7 @@ export function createBotOptionsFromEnvironment(): TradingBotOptions {
     },
     orderbookWsUrl: CFG.ORDERBOOK_WS_URL,
     bookStaleMs: CFG.BOOK_STALE_MS,
+    privateRefreshMs: CFG.PRIVATE_REFRESH_MS,
     hardMinPrice: CFG.HARD_MIN_PRICE,
     hardMaxPrice: CFG.HARD_MAX_PRICE,
     dustBalance: CFG.DUST_BALANCE,
@@ -73,6 +74,10 @@ export function createBotOptionsFromEnvironment(): TradingBotOptions {
       extremePushProbability: CFG.EXTREME_PUSH_PROB,
     },
     quote: {
+      repriceTicks: CFG.QUOTE_REPRICE_TICKS,
+      resizeUnits: CFG.QUOTE_RESIZE_UNITS,
+      sharpMoveTicks: CFG.QUOTE_SHARP_MOVE_TICKS,
+      resumeQuietMs: CFG.QUOTE_RESUME_QUIET_MS,
       quoteLoopMs: CFG.QUOTE_LOOP_MS,
       quoteJitterMs: CFG.QUOTE_JITTER_MS,
       orderFailureCooldownMs: CFG.ORDER_FAILURE_COOLDOWN_MS,

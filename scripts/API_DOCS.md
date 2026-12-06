@@ -16,6 +16,28 @@ Production base URL:
 https://exchange-api.gammaswap.com/api
 ```
 
+Programmatic base URL:
+
+```text
+https://external-api.gammaswap.com/api
+```
+
+See the [WebSocket API](WS_DOCS.md) for the production market stream.
+
+Staging equivalents are `https://staging-exchange-api.gammaswap.com/api` and
+`https://staging-external-api.gammaswap.com/api`. The external route is
+temporarily open without an API key and earns a 2x Trading-point multiplier for
+orders accepted there. This identifies the ingress route, not an authenticated
+program or user. Source attribution is internal and is not part of responses.
+
+Nginx enforces per-IP GET vs write budgets on `/api/` and `/info/` (OPTIONS
+unmetered). UI `/api/` GET is 25/sec burst 50, 15 concurrent; UI `/info/` GET
+is 100/sec burst 200, 60 concurrent. UI `/api/` writes are 40/80/20 and
+`/info/` writes are 5/10/5. External GET is 20/sec burst 40, 20 concurrent;
+external writes are 40/sec burst 80, 20 concurrent. `/api/` uses a 128 KB body limit.
+Rejections return 429 and `Retry-After: 2`. These are starting guardrails, not
+guaranteed throughput.
+
 ## Conventions
 
 - Most blockchain numeric values are encoded as decimal strings in JSON so they can safely represent `bigint` values.
@@ -31,6 +53,10 @@ https://exchange-api.gammaswap.com/api
 | `1`   | `FOK` | Fill or kill.         |
 | `2`   | `IOC` | Immediate or cancel.  |
 | `3`   | `ALO` | Add liquidity only.   |
+
+- Exchange API delays GTC, FOK, and IOC submissions before enqueueing them to the relayer.
+- ALO orders and ordinary cancellations are enqueued immediately. Cancel-replace follows its replacement order's TIF, so the complete request is delayed only when the replacement is non-ALO.
+- Every new order, including an ALO replacement, is rejected with `MARKET_EXPIRED` when its unresolved epoch has already expired. A non-ALO submission is rejected with `EPOCH_EXPIRING` when its epoch cannot clear the configured delay before expiration. Ordinary cancellations remain available after expiration. The relayer performs the authoritative arrival-time expiry check when it receives the order; an already resolved epoch retains its distinct resolved-market rejection.
 
 - `signatureType` values used by this package are:
 
@@ -201,30 +227,29 @@ These fields appear inside most signed action objects:
 
 Used in order book responses.
 
-| Field              | Type    | Description                                   |
-| ------------------ | ------- | --------------------------------------------- |
-| `price`            | string  | Price level.                                  |
-| `size`             | string  | Aggregated size at this price level.          |
-| `orderCount`       | number  | Number of resting orders at this price level. |
-| `orders`           | array   | Optional per-order data at the level.         |
-| `orders[].id`      | string  | Resting order id/hash.                        |
-| `orders[].size`    | string  | Resting order size.                           |
-| `orders[].price`   | number  | Resting order price.                          |
-| `orders[].time`    | number  | Optional timestamp associated with the order. |
-| `orders[].account` | address | Optional account that owns the order.         |
+| Field            | Type   | Description                                   |
+| ---------------- | ------ | --------------------------------------------- |
+| `price`          | string | Price level.                                  |
+| `size`           | string | Aggregated size at this price level.          |
+| `orderCount`     | number | Number of resting orders at this price level. |
+| `orders`         | array  | Optional per-order data at the level.         |
+| `orders[].id`    | string | Resting order id/hash.                        |
+| `orders[].size`  | string | Resting order size.                           |
+| `orders[].price` | number | Resting order price.                          |
+| `orders[].time`  | number | Optional timestamp associated with the order. |
 
 ### NewOrderResponse
 
 Returned by `POST /orders` and as the `replacement` field of `POST /cancel-replace`.
 
-| Field       | Type   | Description                                                                                                                                             |
-| ----------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `orderId`   | string | Order id/hash.                                                                                                                                          |
-| `filled`    | string | Quantity filled by the relayer.                                                                                                                         |
-| `remaining` | string | Quantity still open.                                                                                                                                    |
-| `cancelled` | string | Quantity cancelled.                                                                                                                                     |
-| `status`    | string | `ACCEPTED`, `CANCELLED`, `REJECTED`, `FILLED`, or `PARTIALLY_FILLED`.                                                                                   |
-| `reason`    | string | Empty on normal success, or rejection reason such as `IOC`, `FOK`, `MARGIN`, `INVALID_ORDER`, `MARKET_RESOLVED`, `INTERNAL_ERROR`, `ALO`, or `UNKNOWN`. |
+| Field       | Type   | Description                                                                                                                                                               |
+| ----------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `orderId`   | string | Order id/hash.                                                                                                                                                            |
+| `filled`    | string | Quantity filled by the relayer.                                                                                                                                           |
+| `remaining` | string | Quantity still open.                                                                                                                                                      |
+| `cancelled` | string | Quantity cancelled.                                                                                                                                                       |
+| `status`    | string | `ACCEPTED`, `CANCELLED`, `REJECTED`, `FILLED`, or `PARTIALLY_FILLED`.                                                                                                     |
+| `reason`    | string | Empty on normal success, or rejection reason such as `IOC`, `FOK`, `MARGIN`, `INVALID_ORDER`, `MARKET_EXPIRED`, `MARKET_RESOLVED`, `INTERNAL_ERROR`, `ALO`, or `UNKNOWN`. |
 
 ### CancelResponse
 
@@ -334,20 +359,24 @@ Returns the position snapshot for an account in a market epoch.
 
 #### Response: 200
 
-| Field     | Type    | Description                                                                              |
-| --------- | ------- | ---------------------------------------------------------------------------------------- |
-| `account` | address | Account address for the position.                                                        |
-| `assetId` | string  | Market asset id.                                                                         |
-| `epoch`   | string  | Market epoch.                                                                            |
-| `ts`      | number  | Position snapshot timestamp.                                                             |
-| `size`    | string  | Position size.                                                                           |
-| `margin`  | string  | Position margin.                                                                         |
-| `balance` | string  | Position balance.                                                                        |
-| `pnl`     | string  | Profit and loss for the position (only updates when position is closed and not flipped). |
-| `side`    | boolean | Position side.                                                                           |
-| `bSide`   | boolean | Balance side flag.                                                                       |
-| `mSide`   | boolean | Margin side flag.                                                                        |
-| `pSide`   | boolean | PnL side flag.                                                                           |
+| Field       | Type    | Description                                                                                                        |
+| ----------- | ------- | ------------------------------------------------------------------------------------------------------------------ |
+| `account`   | address | Account address for the position.                                                                                  |
+| `assetId`   | string  | Market asset id.                                                                                                   |
+| `epoch`     | string  | Market epoch.                                                                                                      |
+| `ts`        | number  | Position snapshot timestamp.                                                                                       |
+| `bookSeqId` | string  | Last order-book sequence reflected in the position for this asset and epoch, or `"0"` when none has been recorded. |
+| `size`      | string  | Position size.                                                                                                     |
+| `margin`    | string  | Position margin.                                                                                                   |
+| `balance`   | string  | Position balance.                                                                                                  |
+| `pnl`       | string  | Profit and loss for the position (only updates when position is closed and not flipped).                           |
+| `side`      | boolean | Position side.                                                                                                     |
+| `bSide`     | boolean | Balance side flag.                                                                                                 |
+| `mSide`     | boolean | Margin side flag.                                                                                                  |
+| `pSide`     | boolean | PnL side flag.                                                                                                     |
+
+Compare a position's `bookSeqId` with a book snapshot or a sequenced WebSocket
+update for the same `(assetId, epoch)`. Compare the values as integers.
 
 #### Errors
 
@@ -376,17 +405,19 @@ Returns registered asset metadata for the latest/current asset state.
 
 #### Response: 200
 
-| Field             | Type    | Description                                                           |
-| ----------------- | ------- | --------------------------------------------------------------------- |
-| `assetId`         | string  | Market asset id from the request.                                     |
-| `epoch`           | string  | Current asset epoch (starts at epoch 0).                              |
-| `registered`      | boolean | Whether the asset is registered.                                      |
-| `expiration`      | string  | Current expiration timestamp in unix seconds.                         |
-| `assetType`       | string  | Asset type id (1 = single epoch, 2 = recurring epoch).                |
-| `strikePrice`     | string  | Strike price for the current asset epoch (price to beat).             |
-| `resolutionPrice` | string  | Resolution price for the current asset epoch, or `0` when unresolved. |
-| `isResolved`      | boolean | Whether the current asset epoch has been resolved.                    |
-| `ledger`          | address | Ledger contract address associated with the asset.                    |
+| Field             | Type    | Description                                                                                                     |
+| ----------------- | ------- | --------------------------------------------------------------------------------------------------------------- |
+| `assetId`         | string  | Market asset id from the request.                                                                               |
+| `epoch`           | string  | Current asset epoch (starts at epoch 0).                                                                        |
+| `registered`      | boolean | Whether the asset is registered.                                                                                |
+| `expiration`      | string  | Current expiration timestamp in unix seconds.                                                                   |
+| `assetType`       | string  | Asset type id (1 = single epoch, 2 = recurring epoch).                                                          |
+| `strikePrice`     | string  | Strike price for the current asset epoch (price to beat).                                                       |
+| `resolutionPrice` | string  | Resolution price for the current asset epoch, or `0` when unresolved.                                           |
+| `totalVolume`     | string  | Cumulative filled size for the epoch in base units, counted once per match and excluding self-trade prevention. |
+| `totalMargin`     | string  | Aggregate position margin tracked for the current epoch, in settlement-token base units.                        |
+| `isResolved`      | boolean | Whether the current asset epoch has been resolved.                                                              |
+| `ledger`          | address | Ledger contract address associated with the asset.                                                              |
 
 #### Errors
 
@@ -409,17 +440,19 @@ Returns epoch-specific asset data.
 
 #### Response: 200
 
-| Field             | Type    | Description                                                    |
-| ----------------- | ------- | -------------------------------------------------------------- |
-| `assetId`         | string  | Market asset id from the request.                              |
-| `epoch`           | string  | Market epoch from the request.                                 |
-| `expiration`      | string  | Expiration timestamp for this asset epoch.                     |
-| `strikePrice`     | string  | Strike price for this asset epoch (price to beat).             |
-| `resolutionPrice` | string  | Resolution price for this asset epoch, or `0` when unresolved. |
-| `registered`      | boolean | Whether the asset is registered.                               |
-| `assetType`       | string  | Asset type id (1 = single epoch, 2 = recurring epoch).         |
-| `isResolved`      | boolean | Whether this asset epoch has been resolved.                    |
-| `ledger`          | address | Ledger contract address associated with the asset.             |
+| Field             | Type    | Description                                                                                                     |
+| ----------------- | ------- | --------------------------------------------------------------------------------------------------------------- |
+| `assetId`         | string  | Market asset id from the request.                                                                               |
+| `epoch`           | string  | Market epoch from the request.                                                                                  |
+| `expiration`      | string  | Expiration timestamp for this asset epoch.                                                                      |
+| `strikePrice`     | string  | Strike price for this asset epoch (price to beat).                                                              |
+| `resolutionPrice` | string  | Resolution price for this asset epoch, or `0` when unresolved.                                                  |
+| `totalVolume`     | string  | Cumulative filled size for the epoch in base units, counted once per match and excluding self-trade prevention. |
+| `totalMargin`     | string  | Aggregate position margin tracked for this epoch, in settlement-token base units.                               |
+| `registered`      | boolean | Whether the asset is registered.                                                                                |
+| `assetType`       | string  | Asset type id (1 = single epoch, 2 = recurring epoch).                                                          |
+| `isResolved`      | boolean | Whether this asset epoch has been resolved.                                                                     |
+| `ledger`          | address | Ledger contract address associated with the asset.                                                              |
 
 #### Errors
 
@@ -434,6 +467,13 @@ Returns epoch-specific asset data.
 - `500 INTERNAL_ERROR`
 
 ## Order Book
+
+Each book has its own `seqId` for an `(assetId, epoch)`. Once the relayer retires a resolved book, its snapshots are empty and return `seqId: 0`.
+
+The snapshot's `seqId` uses the same per-book sequence as the
+[WebSocket market updates](WS_DOCS.md#market-updates). See the
+[reconciliation rules](WS_DOCS.md#client-reconciliation-rules) for handling
+resolution and loading a fresh snapshot.
 
 ### GET /book/market/top/:assetId/:epoch
 
@@ -544,6 +584,92 @@ Each item in `buys` and `sells` is the per-order item from an `L2Level.orders` a
 - `500 INTERNAL_ERROR`
 
 ## Orders
+
+### GET /orders/status/:hash
+
+Looks up a submitted placement, cancellation, or cancel-replace operation. `hash`
+must be a 32-byte hexadecimal hash with a `0x` prefix. Hashes are normalized to
+lowercase. No signature is required for this read.
+
+Use the placement's `orderHash`, the cancellation request's `orderHash`, or the
+combined cancel-replace request's `orderHash`. A cancellation request hash differs
+from its target order hash. A cancel-replace request hash differs from both the
+original order hash and the replacement order hash.
+
+#### Response: 200
+
+```json
+{
+  "hash": "0xREQUEST_HASH",
+  "kind": "placement",
+  "processingStatus": "completed",
+  "outcome": "accepted",
+  "order": {
+    "hash": "0xORDER_HASH",
+    "status": "partially-filled",
+    "originalSize": "10000000",
+    "filledSize": "3000000",
+    "remainingSize": "7000000",
+    "cancelledSize": "0"
+  }
+}
+```
+
+| Field              | Meaning                                                                                                                                                                                                                              |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `hash`             | Submitted operation hash.                                                                                                                                                                                                            |
+| `kind`             | `placement`, `cancellation`, `cancel-replace`, or `null` when the operation cannot be identified.                                                                                                                                    |
+| `processingStatus` | `pending` means a receipt exists and processing is outstanding. `completed` means there is a definitive result, including rejection. `unknown` means the exchange cannot establish a definitive processing result.                   |
+| `outcome`          | `accepted` or `rejected` for placements; `cancelled` or `cancel-failed` for cancellations; `replaced`, `cancelled-replacement-rejected`, or `cancel-replace-failed` for cancel-replaces. `null` when no definitive outcome is known. |
+| `reason`           | Optional machine-readable reason for rejection or uncertainty.                                                                                                                                                                       |
+| `order`            | Latest order state for a placement.                                                                                                                                                                                                  |
+| `targetOrder`      | Latest target order state for a cancellation or cancel-replace.                                                                                                                                                                      |
+| `replacementOrder` | Latest replacement order state for a cancel-replace.                                                                                                                                                                                 |
+| `targetOrders`     | A completed cancel-all's affected orders. The zero target hash is not returned as an individual order.                                                                                                                               |
+
+Each nested order has a `hash`, `status`, and `originalSize`, `filledSize`,
+`remainingSize`, and `cancelledSize`. Sizes are decimal strings in base units, or
+`null` when unavailable. Order statuses are `open`, `partially-filled`, `filled`,
+`cancelled`, `expired`, `rejected`, and `unknown`. An optional order-level `reason`
+describes its closure. `filledSize` excludes quantities consumed by self-trade
+prevention (STP); those quantities count toward `cancelledSize`. Historical STP
+consumption from before the counter was introduced cannot be reconstructed.
+
+The operation outcome stays fixed once processing completes, while nested order
+states reflect subsequent fills and cancellations. For example, an accepted
+placement can later show a cancelled order with a nonzero `filledSize`. A
+cancel-replace can show a successfully cancelled target and a rejected replacement.
+
+#### Retention and recovery
+
+Active orders are read from LevelDB and remain discoverable after their operation
+receipt expires and across relayer restarts. Terminal order states and completed
+operation results are retained in Redis for 30 seconds. Pending receipts live
+until their processing deadline plus 30 seconds. A pending receipt past its
+deadline becomes `unknown` with reason `PROCESSING_TIMEOUT` when queried. Worker
+drops and unexpected errors can instead report `REQUEST_EXPIRED`,
+`DUPLICATE_REQUEST`, or `PROCESSING_FAILED`.
+
+After the relevant records expire, a missing order produces `unknown`; absence
+does not prove rejection, filling, or cancellation. Redis resets and rollbacks
+can shorten this recovery window. Rollback clears operation results, terminal
+records, and cached lookup replies; surviving active orders are recovered from
+LevelDB. A normal restart does not clear these Redis records or recreate acceptance
+events. HTTP responses use `Cache-Control: no-store`.
+
+Bots should query promptly when a submission's result is uncertain. For a
+cancellation, also inspect the target's state: an already filled or cancelled
+target is closed even if the cancellation request itself is unknown. After a
+longer outage, reconcile open orders, positions, and balances before deciding
+whether to submit another operation. `unknown` is not confirmation that a request
+never executed.
+
+#### Errors
+
+- `400 INVALID_ORDER_HASH`: the path parameter is not a 32-byte hexadecimal hash.
+- `503`: the exchange is paused, enqueueing or lookup failed, or the relayer timed
+  out. Dependency exceptions return `ORDER_STATUS_UNAVAILABLE`. These failures
+  are distinct from a successful HTTP 200 response with `processingStatus: "unknown"`.
 
 ### POST /orders
 

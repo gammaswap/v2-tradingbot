@@ -1,3 +1,4 @@
+import { applyBalanceSnapshot } from "./accountBalance.js";
 import { Wallet, ZeroAddress, isAddress } from "ethers";
 import {
   DEFAULT_CFG,
@@ -10,11 +11,12 @@ import {
 import { apiGetAsset, apiGetBalance, apiGetPosition } from "../api/api.js";
 import { cancelAllOpenOrdersOnShutdown, cleanUpAllOrders, hasPendingOrders } from "./loops.js";
 import { initializePeriodLength } from "./state.js";
+import { applyPositionSnapshot } from "./inventory.js";
 import { RuntimeEventQueue } from "./events.js";
+import { SharpMoveProtection } from "./sharpMove.js";
 import { startOracleFeed, type OracleFeed } from "./oracle.js";
 import { startOrderBookFeed, type OrderBookFeed } from "./orderbook.js";
 import { runRuntimeCoordinator } from "./coordinator.js";
-import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
 import { clamp, isBigIntString, sleep } from "../utils/utils.js";
 import { Logger, type LogLevel } from "../utils/logger.js";
 import {
@@ -53,11 +55,16 @@ export type TradingBotOptions = {
   contracts: ContractAddresses;
   orderbookWsUrl?: string;
   bookStaleMs?: number;
+  privateRefreshMs?: number;
   hardMinPrice?: number;
   hardMaxPrice?: number;
   dustBalance?: bigint;
   maxOrderSize?: number;
   quote?: {
+    repriceTicks?: number;
+    resizeUnits?: number;
+    sharpMoveTicks?: number;
+    resumeQuietMs?: number;
     quoteLoopMs?: number;
     quoteJitterMs?: number;
     orderFailureCooldownMs?: number;
@@ -256,10 +263,15 @@ function getOptionOverrides(options: TradingBotOptions): Record<string, unknown>
     DEPOSIT_LEDGER_ADDRESS: options.contracts.depositLedger,
     ORDERBOOK_WS_URL: options.orderbookWsUrl,
     BOOK_STALE_MS: options.bookStaleMs,
+    PRIVATE_REFRESH_MS: options.privateRefreshMs,
     HARD_MIN_PRICE: options.hardMinPrice,
     HARD_MAX_PRICE: options.hardMaxPrice,
     DUST_BALANCE: options.dustBalance,
     MAX_ORDER_SIZE: options.maxOrderSize,
+    QUOTE_REPRICE_TICKS: options.quote?.repriceTicks,
+    QUOTE_RESIZE_UNITS: options.quote?.resizeUnits,
+    QUOTE_SHARP_MOVE_TICKS: options.quote?.sharpMoveTicks,
+    QUOTE_RESUME_QUIET_MS: options.quote?.resumeQuietMs,
     QUOTE_LOOP_MS: options.quote?.quoteLoopMs,
     QUOTE_JITTER_MS: options.quote?.quoteJitterMs,
     ORDER_FAILURE_COOLDOWN_MS: options.quote?.orderFailureCooldownMs,
@@ -316,6 +328,7 @@ function getOptionOverrides(options: TradingBotOptions): Record<string, unknown>
 
 export class TradingBot {
   private readonly wallet: Wallet;
+  private readonly sharpMove: SharpMoveProtection;
   private readonly context: BotContext;
   private readonly controlSocketPath?: string;
   private readonly abortController = new AbortController();
@@ -337,6 +350,7 @@ export class TradingBot {
     }
 
     this.wallet = options.wallet;
+    this.sharpMove = new SharpMoveProtection(this.wallet);
     this.controlSocketPath = options.controlSocketPath;
     this.context = createBotContext(getOptionOverrides(options));
     this.context.state.account = this.wallet.address;
@@ -374,20 +388,19 @@ export class TradingBot {
     await sleep(1000 * 2);
     const balance = await apiGetBalance();
     const position = await apiGetPosition(STATE.epoch);
-    STATE.invBase =
-      protocolValueToSafeNumber(position.balance, "position balance") * (position.bSide ? -1 : 1);
-    STATE.accountBalance = protocolValueToSafeNumber(balance.balance, "account balance");
-    STATE.baseBal = protocolValueToSafeNumber(
-      balance.balance - balance.pending,
-      "available base balance",
-    );
+    if (!applyPositionSnapshot(position)) {
+      throw new Error("Unable to initialize inventory from the position snapshot");
+    }
+    applyBalanceSnapshot(STATE, balance);
 
     const queue = new RuntimeEventQueue();
     // This call is unconditional so the bot always owns an OracleFeed
     // with close() and waitForFirstPrice(). startOracleFeed() returns a
     // no-op feed when USE_ORACLE_FAIR_VALUE is false, so no oracle
     // websocket is started in that mode.
-    this.oracleFeed = await startOracleFeed(queue);
+    this.oracleFeed = await startOracleFeed(queue, (price) => {
+      if (this.running) this.sharpMove.onFairValue(price);
+    });
     this.orderBookFeed = await startOrderBookFeed(queue);
 
     if (CFG.USE_ORACLE_FAIR_VALUE) {
@@ -412,8 +425,12 @@ export class TradingBot {
       queue,
       this.abortController.signal,
       this.context,
-    ).finally(() => {
+      () => this.sharpMove.requestSweep(),
+    ).finally(async () => {
       this.running = false;
+      await this.sharpMove.stop();
+      this.context.state.sharpMovePause = null;
+      this.context.state.makerQuoteReference = null;
     });
     logger.info("trading bot started", { assetId: CFG.ASSET_ID, epoch: STATE.epoch.toString() });
   }
@@ -429,6 +446,7 @@ export class TradingBot {
   private async stopInContext(): Promise<void> {
     logger.info("stopping trading bot");
     this.abortController.abort();
+    await this.sharpMove.stop();
 
     // Wait for an in-flight coordinator pass so it cannot submit new work
     // concurrently with the shutdown cancel-all request.

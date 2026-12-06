@@ -19,6 +19,7 @@ export type BookSnapshot = {
 export type BalanceSnapshot = {
   account: string;
   ts: number;
+  txId?: bigint;
   balance: bigint;
   pending: bigint;
 };
@@ -74,6 +75,8 @@ export type PositionSnapshot = {
   assetId: bigint;
   epoch: bigint;
   ts: number;
+  txId?: bigint;
+  bookSeqId?: bigint;
   size: bigint;
   margin: bigint;
   balance: bigint;
@@ -88,6 +91,7 @@ export type ApiPositionResponse = PositionSnapshot;
 
 export type ApiPendingResponse = {
   assetId: bigint;
+  seqId: bigint;
   ts: bigint;
   epoch: bigint;
   buys: PendingOrder[];
@@ -113,6 +117,8 @@ export type ApiClaimableResponse = {
 export type ApiAssetResponse = {
   assetId: bigint;
   epoch: bigint;
+  totalVolume?: bigint;
+  totalMargin?: bigint;
   registered: boolean;
   expiration: bigint;
   assetType: bigint;

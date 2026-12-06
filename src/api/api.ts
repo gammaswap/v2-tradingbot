@@ -1,13 +1,26 @@
 import { isAddress, type Wallet, ZeroAddress, ZeroHash } from "ethers";
 import {
+  buildCancel,
+  buildCancelReplace,
+  buildOrder,
   createExchangeClient,
   createInfoClient,
+  getDefaultExchangeContracts,
+  getExchangeDomain,
+  hashFillOrderJS,
+  hashCancelOrderJS,
+  hashCancelReplaceOrderJS,
   OrderSide,
+  parsePriceInput,
+  parseSizeInput,
+  SignatureType,
   TimeInForce,
   type ExchangeClient,
   type ExchangeContractsInput,
   type FetchLike,
   type HttpResult,
+  type PlaceOrderInput,
+  type OrderStatusResponse,
 } from "@gammaswap/v2-exchange-sdk";
 import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE, type Side } from "../runtime/context.js";
 import type {
@@ -23,8 +36,17 @@ import type {
 } from "../utils/types.js";
 import { assertProtocolOrder, assertProtocolPrice } from "../utils/protocolPrice.js";
 import { Logger } from "../utils/logger.js";
+import { measureAsync } from "../utils/timing.js";
 
 const logger = new Logger("api");
+
+function submissionTimingSummary(response: { data: unknown }): Record<string, unknown> {
+  const data = response.data;
+  return {
+    exchangeStatus:
+      data != null && typeof data === "object" && "status" in data ? data.status : undefined,
+  };
+}
 
 const PRICE_TENTH_CENT_SCALE = 1_000n;
 const SIZE_HUNDREDTH_SCALE = 10_000n;
@@ -39,7 +61,20 @@ const sdkFetch: FetchLike = async (url, init = {}) => {
     headers.set("X-SIGNATURE", createHmac("sha256", CFG.API_SECRET).update(body).digest("hex"));
   }
 
-  return fetch(url, { ...init, headers });
+  return measureAsync(
+    logger,
+    "http",
+    {
+      assetId: CFG.ASSET_ID,
+      method: init.method ?? "GET",
+      path: new URL(String(url)).pathname,
+    },
+    () => fetch(url, { ...init, headers }),
+    (response) => ({
+      httpStatus: response.status,
+      httpOk: response.ok,
+    }),
+  );
 };
 
 export function getInfoClientOptions() {
@@ -203,6 +238,7 @@ function normalizeBook(data: any): ApiBookResponse {
 function normalizePending(data: any, address: string, epoch: number): ApiPendingResponse {
   return {
     assetId: parseBigIntField(data.assetId ?? CFG.ASSET_ID, "pending.assetId"),
+    seqId: parseBigIntField(data.seqId, "pending.seqId"),
     ts: parseBigIntField(data.ts ?? Date.now(), "pending.ts"),
     epoch: parseBigIntField(data.epoch ?? epoch, "pending.epoch"),
     buys: normalizePendingOrders(data.buys ?? [], "buy", epoch).map((order) => ({
@@ -220,6 +256,7 @@ function normalizeBalance(data: any): ApiBalancesResponse {
   return {
     account: String(data.account ?? STATE.account),
     ts: parseNumberField(data.ts ?? Date.now(), "balance.ts"),
+    txId: data.txId == null ? undefined : parseBigIntField(data.txId, "balance.txId"),
     balance: parseBigIntField(data.balance, "balance.balance"),
     pending: parseBigIntField(data.pending, "balance.pending"),
   };
@@ -231,6 +268,9 @@ function normalizePosition(data: any, epoch: number): ApiPositionResponse {
     assetId: parseBigIntField(data.assetId ?? CFG.ASSET_ID, "position.assetId"),
     epoch: parseBigIntField(data.epoch ?? epoch, "position.epoch"),
     ts: parseNumberField(data.ts ?? Date.now(), "position.ts"),
+    txId: data.txId == null ? undefined : parseBigIntField(data.txId, "position.txId"),
+    bookSeqId:
+      data.bookSeqId == null ? undefined : parseBigIntField(data.bookSeqId, "position.bookSeqId"),
     size: parseBigIntField(data.size, "position.size"),
     margin: parseBigIntField(data.margin, "position.margin"),
     balance: parseBigIntField(data.balance, "position.balance"),
@@ -257,6 +297,12 @@ export function normalizeAsset(data: any): ApiAssetResponse {
   return {
     assetId: parseBigIntField(data.assetId, "asset.assetId"),
     epoch: parseBigIntField(data.epoch, "asset.epoch"),
+    ...(data.totalVolume == null
+      ? {}
+      : { totalVolume: parseBigIntField(data.totalVolume, "asset.totalVolume") }),
+    ...(data.totalMargin == null
+      ? {}
+      : { totalMargin: parseBigIntField(data.totalMargin, "asset.totalMargin") }),
     registered: Boolean(data.registered),
     expiration: parseBigIntField(data.expiration, "asset.expiration"),
     assetType: parseBigIntField(data.assetType, "asset.assetType"),
@@ -296,6 +342,14 @@ export async function apiGetAssetAtEpoch(epoch: bigint | number): Promise<ApiAss
 export async function apiGetBalance(): Promise<ApiBalancesResponse> {
   const data = unwrapData(await getInfoClient().getBalance(STATE.account));
   return normalizeBalance(data);
+}
+
+export async function apiGetOrderStatus(hash: string): Promise<OrderStatusResponse> {
+  const { data } = await getInfoClient().getOrderStatus(hash);
+  if (data.hash !== hash.toLowerCase()) {
+    throw new Error("Order status response has an unexpected hash");
+  }
+  return data;
 }
 
 export async function apiGetPosition(epoch: bigint | number): Promise<ApiPositionResponse> {
@@ -345,6 +399,34 @@ export async function apiLastResolutionPrice(): Promise<ApiResolutionPriceRespon
   return normalizeResolutionPrice(data);
 }
 
+function signingDomain() {
+  const contracts =
+    getConfiguredContracts() ?? getDefaultExchangeContracts(CFG.CHAIN_ID.toString());
+  if (!contracts) throw new Error(`No exchange contracts configured for chain ${CFG.CHAIN_ID}`);
+  return getExchangeDomain(CFG.CHAIN_ID, contracts.exchange);
+}
+
+function calculateOrderHash(wallet: Wallet, input: PlaceOrderInput): string {
+  if (input.nonce == null) {
+    throw new Error("An explicit nonce is required for the onPrepared callback");
+  }
+  const order = buildOrder({
+    assetId: input.assetId,
+    epoch: input.epoch,
+    side: input.side,
+    price: parsePriceInput(input.price),
+    size: parseSizeInput(input.size),
+    timeInForce: input.timeInForce ?? TimeInForce.GTC,
+    nonce: input.nonce,
+    signer: wallet.address,
+    signatureType: SignatureType.EOA,
+    sender: wallet.address,
+    approvalNonce: 0n,
+  });
+  return hashFillOrderJS(order, signingDomain());
+}
+
+/** Calls onPrepared synchronously before submission; the callback requires an explicit nonce. */
 export async function apiSendOrder(
   wallet: Wallet,
   order: {
@@ -355,10 +437,11 @@ export async function apiSendOrder(
     tif?: 0n | 1n | 2n | 3n;
     nonce?: bigint;
   },
+  onPrepared?: (orderHash: string) => void,
 ) {
   assertProtocolOrder(order.side, order.size, order.price);
   const client = getExchangeClient(wallet);
-  const res = await client.placeOrder({
+  const input = {
     assetId: CFG.ASSET_ID,
     epoch: order.epoch.toString(),
     side: order.side === "buy" ? OrderSide.BUY : OrderSide.SELL,
@@ -366,7 +449,22 @@ export async function apiSendOrder(
     size: protocolAmountToSdkInput(order.size),
     timeInForce: order.tif ?? TimeInForce.GTC,
     ...(order.nonce == null ? {} : { nonce: order.nonce }),
-  });
+  };
+  if (onPrepared) onPrepared(calculateOrderHash(wallet, input));
+  const res = await measureAsync(
+    logger,
+    "place-order",
+    {
+      assetId: CFG.ASSET_ID,
+      epoch: order.epoch.toString(),
+      nonce: order.nonce?.toString(),
+      side: order.side,
+      price: order.price,
+      size: order.size,
+    },
+    () => client.placeOrder(input),
+    submissionTimingSummary,
+  );
 
   logger.debug("signedOrderMessage:", res.request);
   return res;
@@ -377,6 +475,7 @@ export async function apiCancelOrder(
   epoch: bigint | number,
   orderHash: string,
   nonce?: bigint,
+  onPrepared?: (requestHash: string) => void,
 ) {
   const client = getExchangeClient(wallet);
   const input = {
@@ -385,10 +484,37 @@ export async function apiCancelOrder(
   };
 
   const nonceInput = nonce == null ? {} : { nonce };
-  const res =
-    orderHash.toLowerCase() === ZeroHash.toLowerCase()
-      ? await client.cancelAll({ ...input, ...nonceInput })
-      : await client.cancelOrder({ ...input, orderHash, ...nonceInput });
+  if (onPrepared) {
+    if (nonce == null) {
+      throw new Error("An explicit nonce is required for the onPrepared callback");
+    }
+    const command = buildCancel({
+      ...input,
+      orderHash,
+      nonce,
+      signer: wallet.address,
+      signatureType: SignatureType.EOA,
+      sender: wallet.address,
+      approvalNonce: 0n,
+    });
+    onPrepared(hashCancelOrderJS(command, signingDomain()));
+  }
+  const cancelAll = orderHash.toLowerCase() === ZeroHash.toLowerCase();
+  const res = await measureAsync(
+    logger,
+    cancelAll ? "cancel-all" : "cancel-order",
+    {
+      assetId: CFG.ASSET_ID,
+      epoch: epoch.toString(),
+      orderHash,
+      nonce: nonce?.toString(),
+    },
+    () =>
+      cancelAll
+        ? client.cancelAll({ ...input, ...nonceInput })
+        : client.cancelOrder({ ...input, orderHash, ...nonceInput }),
+    submissionTimingSummary,
+  );
 
   logger.debug("signedCancelMessage:", res.request);
   return res;
@@ -405,6 +531,7 @@ export async function apiClaim(wallet: Wallet, epoch: bigint | number) {
   return res;
 }
 
+/** Supplies the replacement order hash and command hash before submission. */
 export async function apiCancelReplaceOrder(
   wallet: Wallet,
   input: {
@@ -418,23 +545,56 @@ export async function apiCancelReplaceOrder(
     nonce: bigint;
     replacementNonce: bigint;
   },
+  onPrepared?: (replacementHash: string, requestHash: string) => void,
 ) {
   assertProtocolOrder(input.side, input.size, input.price);
   const client = getExchangeClient(wallet);
-  const res = await client.cancelReplaceOrder({
+  const orderInput = {
     assetId: CFG.ASSET_ID,
     epoch: input.epoch.toString(),
     cancelOrderHash: input.orderHash,
     side: input.side === "buy" ? OrderSide.BUY : OrderSide.SELL,
     price: protocolPriceToSdkInput(input.price),
     size: protocolAmountToSdkInput(input.size),
-    // The installed SDK exposes GTC/FOK/IOC constants but the API also
-    // supports ALO as value 3.
-    timeInForce: input.timeInForce ?? 3n,
+    timeInForce: input.timeInForce ?? TimeInForce.ALO,
     allOrNothing: input.allOrNothing ?? false,
     nonce: input.nonce,
     replacementNonce: input.replacementNonce,
-  });
+  };
+  if (onPrepared) {
+    const replacementHash = calculateOrderHash(wallet, {
+      ...orderInput,
+      nonce: input.replacementNonce,
+    });
+    const command = buildCancelReplace({
+      assetId: orderInput.assetId,
+      epoch: orderInput.epoch,
+      cancelOrderHash: input.orderHash,
+      replacementOrderHash: replacementHash,
+      allOrNothing: orderInput.allOrNothing,
+      nonce: input.nonce,
+      signer: wallet.address,
+      signatureType: SignatureType.EOA,
+      sender: wallet.address,
+      approvalNonce: 0n,
+    });
+    onPrepared(replacementHash, hashCancelReplaceOrderJS(command, signingDomain()));
+  }
+  const res = await measureAsync(
+    logger,
+    "cancel-replace-order",
+    {
+      assetId: CFG.ASSET_ID,
+      epoch: input.epoch.toString(),
+      orderHash: input.orderHash,
+      nonce: input.nonce.toString(),
+      side: input.side,
+      price: input.price,
+      size: input.size,
+    },
+    () => client.cancelReplaceOrder(orderInput),
+    submissionTimingSummary,
+  );
 
   logger.debug("signedCancelReplaceMessage:", res.request);
   return res;

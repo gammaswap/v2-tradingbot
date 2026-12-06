@@ -1,4 +1,4 @@
-import { NonceManager, TimeInForce } from "@gammaswap/v2-exchange-sdk";
+import { NonceManager, TimeInForce, type OrderStatusResponse } from "@gammaswap/v2-exchange-sdk";
 
 export type IntentStatus =
   "reserved" | "attempted" | "accepted" | "unknown" | "rejected" | "completed" | "unfulfillable";
@@ -50,8 +50,11 @@ export type TrackedOrderIntent = OrderIntentInput & {
   status: IntentStatus;
   attempts: number;
   lastAttemptAt: number | null;
+  expectedOrderHash: string | null;
   requestHash: string | null;
   nextRetryAt: number;
+  nextRecoveryAt: number;
+  recoveryStatus: OrderStatusResponse | null;
   outcome?: IntentOutcome;
   replacementNonce?: bigint;
 };
@@ -87,6 +90,10 @@ export class OrderIntentManager {
     private readonly nonceManager = new NonceManager(),
   ) {}
 
+  nextNonce(): bigint {
+    return this.nonceManager.next();
+  }
+
   getOrCreate(input: OrderIntentInput): TrackedOrderIntent {
     const normalized = normalizeIntentInput(input);
     const intentId = makeOrderIntentId(normalized);
@@ -101,8 +108,11 @@ export class OrderIntentManager {
       status: "reserved" as const,
       attempts: 0,
       lastAttemptAt: null,
+      expectedOrderHash: null,
       requestHash: null,
       nextRetryAt: 0,
+      nextRecoveryAt: 0,
+      recoveryStatus: null,
       replacementNonce: normalized.kind === "cancel-replace" ? this.nonceManager.next() : undefined,
     } as TrackedOrderIntent;
     this.store.set(intent);
@@ -119,11 +129,23 @@ export class OrderIntentManager {
       );
   }
 
+  private isCurrent(intent: TrackedOrderIntent): boolean {
+    // A later submission can reuse the same logical ID with a new nonce.
+    return this.store.get(intent.intentId) === intent;
+  }
+
+  awaitsConfirmation(intent: TrackedOrderIntent): boolean {
+    return this.isCurrent(intent) && intent.status !== "accepted";
+  }
+
   canAttempt(intent: TrackedOrderIntent, now = Date.now()): boolean {
-    return now >= intent.nextRetryAt;
+    return (
+      intent.status !== "unknown" && this.awaitsConfirmation(intent) && now >= intent.nextRetryAt
+    );
   }
 
   markAttempted(intent: TrackedOrderIntent): void {
+    if (!this.awaitsConfirmation(intent)) return;
     intent.status = "attempted";
     intent.attempts += 1;
     const now = Date.now();
@@ -134,12 +156,17 @@ export class OrderIntentManager {
   }
 
   markAccepted(intent: TrackedOrderIntent, requestHash: string | null = null): void {
+    if (!this.awaitsConfirmation(intent)) return;
     intent.status = "accepted";
     intent.requestHash = requestHash;
     this.store.set(intent);
   }
 
   markUnknown(intent: TrackedOrderIntent, requestHash: string | null = null): void {
+    if (!this.awaitsConfirmation(intent)) return;
+    if (intent.status !== "unknown") {
+      intent.nextRecoveryAt = Date.now() + 1_000;
+    }
     intent.status = "unknown";
     if (requestHash != null) intent.requestHash = requestHash;
     this.store.set(intent);
@@ -149,12 +176,14 @@ export class OrderIntentManager {
     outcome?: IntentOutcome,
     requestHash: string | null = null,
   ): void {
+    if (!this.isCurrent(intent)) return;
     intent.status = "completed";
     intent.outcome = outcome;
     if (requestHash != null) intent.requestHash = requestHash;
     this.store.set(intent);
   }
   markUnfulfillable(intent: TrackedOrderIntent): void {
+    if (!this.isCurrent(intent)) return;
     intent.status = "unfulfillable";
     this.store.set(intent);
   }

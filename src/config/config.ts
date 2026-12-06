@@ -48,7 +48,7 @@ function envApiUrl(): string {
     }
   }
 
-  return "https://exchange-api.gammaswap.com/api";
+  return "https://external-api.gammaswap.com/api";
 }
 
 function envBool(name: string, def: boolean): boolean {
@@ -264,6 +264,7 @@ export function validateRiskConfiguration(config = CFG): string[] {
   }
 
   for (const name of [
+    "PRIVATE_REFRESH_MS",
     "QUOTE_LOOP_MS",
     "AGGRESS_MS",
     "BOOK_STALE_MS",
@@ -289,6 +290,20 @@ export function validateRiskConfiguration(config = CFG): string[] {
     if (!Number.isFinite(config[name]) || config[name] < 0) {
       errors.push(`${name} must be a non-negative finite number`);
     }
+  }
+
+  for (const name of [
+    "QUOTE_REPRICE_TICKS",
+    "QUOTE_RESIZE_UNITS",
+    "QUOTE_RESUME_QUIET_MS",
+  ] as const) {
+    if (!Number.isSafeInteger(config[name]) || config[name] <= 0) {
+      errors.push(`${name} must be a positive safe integer`);
+    }
+  }
+
+  if (!Number.isSafeInteger(config.QUOTE_SHARP_MOVE_TICKS) || config.QUOTE_SHARP_MOVE_TICKS < 0) {
+    errors.push("QUOTE_SHARP_MOVE_TICKS must be a non-negative safe integer");
   }
 
   if (
@@ -367,15 +382,16 @@ function buildConfig() {
     ),
     EXCHANGE_ADDRESS: envStr("EXCHANGE_ADDRESS", ""),
 
-    ORDERBOOK_WS_URL: envStr("ORDERBOOK_WS_URL", "wss://exchange-api.gammaswap.com/ws/"),
+    ORDERBOOK_WS_URL: envStr("ORDERBOOK_WS_URL", "wss://external-api.gammaswap.com/ws/"),
     // Maximum age, in milliseconds, for the last usable order-book update.
     // The strategy compares the current time with STATE.bookUpdatedAtMs. If
     // the book is older than this threshold, it is considered stale and the
     // bot pauses quoting until a fresh usable book update arrives.
     BOOK_STALE_MS: envNum("BOOK_STALE_MS", 45000),
+    PRIVATE_REFRESH_MS: envNum("PRIVATE_REFRESH_MS", 5_000),
 
     // ===============Fair Value Parameters===============
-    ORACLE_FEED_WS_URL: envStr("ORACLE_FEED_WS_URL", "wss://exchange-api.gammaswap.com/oracle-ws/"),
+    ORACLE_FEED_WS_URL: envStr("ORACLE_FEED_WS_URL", "wss://oracle-api.gammaswap.com/ws/"),
     // Estimate of probability of contract winning based on Black-Scholes model
     // Fair-value model:
     //   tau = expiresInSec / secondsPerYear
@@ -567,6 +583,10 @@ function buildConfig() {
     // Ladder construction model: 1 builds equidistant levels; 2 uses the
     // growth-space model, whose spacing expands by LEVEL_SPACING_GROWTH.
     LADDER_PRICE_MODEL: envNum("LADDER_PRICE_MODEL", 1),
+    QUOTE_REPRICE_TICKS: envNum("QUOTE_REPRICE_TICKS", 10),
+    QUOTE_RESIZE_UNITS: envNum("QUOTE_RESIZE_UNITS", 11),
+    QUOTE_SHARP_MOVE_TICKS: envNum("QUOTE_SHARP_MOVE_TICKS", 500),
+    QUOTE_RESUME_QUIET_MS: envNum("QUOTE_RESUME_QUIET_MS", 1_000),
     // Base interval, in milliseconds, between passive quote-maintenance
     // passes.
     QUOTE_LOOP_MS: envNum("QUOTE_LOOP_MS", 10000),

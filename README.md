@@ -28,7 +28,7 @@ if (!process.env.PRIVATE_KEY) throw new Error("PRIVATE_KEY is required");
 const options: TradingBotOptions = {
   wallet: new Wallet(process.env.PRIVATE_KEY),
   isTaker: false, // maker mode: passive ALO quote maintenance
-  apiUrl: "https://exchange-api.gammaswap.com/api",
+  apiUrl: "https://external-api.gammaswap.com/api",
   // Omit `api` only when the target exchange endpoint does not require it.
   api: {
     key: process.env.GAMMASWAP_API_KEY ?? "",
@@ -98,7 +98,7 @@ environment injection for the wallet and API credentials.
 
 Prices use GammaSwap protocol units: `1,000` is $0.001 and `999,000` is
 $0.999. Contract sizes use one million protocol units per contract. Orders
-require whole-unit sizes: the minimum and lot increment are both `1,000,000`
+submitted by this bot require whole-unit sizes: the minimum and lot increment are both `1,000,000`
 protocol units (one contract, representing 1 USDC at settlement). Size caps
 `maxOrderSize` and `aggression.maxAggressQty` must also be multiples of
 `1,000,000`. Prices and collateral amounts can still be fractional USDC. The
@@ -587,6 +587,20 @@ since the last notification or the interval has elapsed when a new price arrives
 Significant moves can notify before the interval. First updates, stale/recovery
 transitions, and epoch changes notify immediately. Package consumers configure
 these through `fairValue.notifyMinChangeTicks` and `fairValue.notifyIntervalMs`.
+
+`PRIVATE_REFRESH_MS` sets the interval between routine reconciliations of pending
+orders, balance, and position. It defaults to 15000 milliseconds. Package consumers
+can set `privateRefreshMs` per bot.
+
+`QUOTE_REPRICE_TICKS` sets the minimum price move for replacing a resting quote
+or reconsidering target prices during an active batch. The threshold is inclusive
+and must be a positive integer. The default of 10 ticks is one cent. Set it to
+20 for two cents, or use `quote.repriceTicks` when constructing a bot.
+
+`QUOTE_RESIZE_UNITS` sets the minimum difference between a resting order’s
+remaining size and its target size that triggers replacement. It defaults to
+11 whole units and accepts positive integers. A difference of exactly the
+configured size qualifies. Package consumers can set `quote.resizeUnits`.
 
 `MAX_CAPITAL_EXPOSURE_PERCENT` limits the percentage of account collateral
 available to the order planner. `BASE_RESERVE_MIN` is an absolute balance floor

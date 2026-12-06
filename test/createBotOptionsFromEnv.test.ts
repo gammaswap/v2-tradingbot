@@ -22,6 +22,49 @@ afterEach(() => {
   vi.resetModules();
 });
 
+it.each([
+  [undefined, 5_000],
+  ["300000", 300_000],
+] as const)("forwards the routine private refresh interval (%s)", async (value, expected) => {
+  vi.stubEnv("PRIVATE_REFRESH_MS", value);
+  const { createBotOptionsFromEnvironment } = await import("../src/app/createBotOptionsFromEnv.js");
+  expect(createBotOptionsFromEnvironment().privateRefreshMs).toBe(expected);
+});
+
+it.each([
+  [undefined, 10],
+  ["20", 20],
+] as const)("forwards quote repricing ticks from the environment (%s)", async (value, expected) => {
+  vi.stubEnv("QUOTE_REPRICE_TICKS", value);
+  const { createBotOptionsFromEnvironment } = await import("../src/app/createBotOptionsFromEnv.js");
+  expect(createBotOptionsFromEnvironment().quote?.repriceTicks).toBe(expected);
+});
+
+it.each([
+  [undefined, 11],
+  ["20", 20],
+] as const)("forwards quote resize units from the environment (%s)", async (value, expected) => {
+  vi.stubEnv("QUOTE_RESIZE_UNITS", value);
+  const { createBotOptionsFromEnvironment } = await import("../src/app/createBotOptionsFromEnv.js");
+  expect(createBotOptionsFromEnvironment().quote?.resizeUnits).toBe(expected);
+});
+
+it.each([
+  ["30", undefined, 30, 1_000],
+  ["60", "1500", 60, 1_500],
+] as const)(
+  "forwards sharp move settings (%s, %s)",
+  async (ticks, quietMs, expectedTicks, expectedMs) => {
+    vi.stubEnv("QUOTE_SHARP_MOVE_TICKS", ticks);
+    vi.stubEnv("QUOTE_RESUME_QUIET_MS", quietMs);
+    const { createBotOptionsFromEnvironment } =
+      await import("../src/app/createBotOptionsFromEnv.js");
+    const { quote } = createBotOptionsFromEnvironment();
+    expect(quote?.sharpMoveTicks).toBe(expectedTicks);
+    expect(quote?.resumeQuietMs).toBe(expectedMs);
+  },
+);
+
 describe("oracle notification environment forwarding", () => {
   it.each([
     [undefined, undefined, 2, 500],

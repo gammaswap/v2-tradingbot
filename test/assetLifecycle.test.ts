@@ -21,8 +21,7 @@ function dependencies() {
   return {
     getClaimable: vi.fn().mockResolvedValue(0n),
     claim: vi.fn().mockResolvedValue(undefined),
-    hasPendingOrders: vi.fn().mockResolvedValue(false),
-    cancelAllOrders: vi.fn().mockResolvedValue(undefined),
+    retainUnresolvedEpoch: vi.fn(),
     refreshFairValue: vi.fn(),
     markResolved: vi.fn(),
   };
@@ -38,7 +37,7 @@ describe("asset lifecycle reconciliation", () => {
     const result = await reconcileAssetEpoch(state, current, {} as never, deps);
 
     expect(result).toEqual({ changed: false, resolved: false });
-    expect(state.asset).toBe(current);
+    expect(state.asset).toStrictEqual(current);
   });
 
   it("marks an unchanged resolved epoch without using resolutionPrice as the status", async () => {
@@ -54,10 +53,24 @@ describe("asset lifecycle reconciliation", () => {
     expect(deps.markResolved).toHaveBeenCalledOnce();
   });
 
+  it("preserves a WebSocket resolution while the REST status is still unresolved", async () => {
+    const state = createInitialState();
+    state.epoch = 4n;
+    state.resolvedEpoch = 4n;
+    const deps = dependencies();
+
+    const result = await reconcileAssetEpoch(state, asset(4n), {} as never, deps);
+
+    expect(result).toEqual({ changed: false, resolved: true });
+    expect(state.asset?.isResolved).toBe(true);
+    expect(deps.markResolved).toHaveBeenCalledOnce();
+  });
+
   it("claims the previous position and advances to the API-provided epoch", async () => {
     const state = createInitialState();
     state.epoch = 4n;
     const deps = dependencies();
+    state.resolvedEpoch = 4n;
     deps.getClaimable.mockResolvedValue(1n);
     const current = asset(5n);
 
@@ -72,22 +85,23 @@ describe("asset lifecycle reconciliation", () => {
     expect(deps.refreshFairValue).toHaveBeenCalledOnce();
   });
 
-  it("does not advance while pending orders require cleanup", async () => {
+  it("advances while retaining an unresolved epoch for settlement", async () => {
     const state = createInitialState();
     state.epoch = 4n;
     const deps = dependencies();
-    deps.hasPendingOrders.mockResolvedValue(true);
 
     const result = await reconcileAssetEpoch(state, asset(5n), {} as never, deps);
 
-    expect(result.changed).toBe(false);
-    expect(state.epoch).toBe(4n);
-    expect(deps.cancelAllOrders).toHaveBeenCalledOnce();
+    expect(result.changed).toBe(true);
+    expect(state.epoch).toBe(5n);
+    expect(deps.retainUnresolvedEpoch).toHaveBeenCalledOnce();
+    expect(deps.getClaimable).not.toHaveBeenCalled();
   });
 
   it("skips a losing position when the claimable amount is zero", async () => {
     const state = createInitialState();
     state.epoch = 4n;
+    state.resolvedEpoch = 4n;
     const deps = dependencies();
 
     const result = await reconcileAssetEpoch(state, asset(5n), {} as never, deps);
@@ -100,6 +114,7 @@ describe("asset lifecycle reconciliation", () => {
   it("continues when claimability lookup fails", async () => {
     const state = createInitialState();
     state.epoch = 4n;
+    state.resolvedEpoch = 4n;
     const deps = dependencies();
     deps.getClaimable.mockRejectedValue(new Error("claimability unavailable"));
 
