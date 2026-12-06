@@ -141,12 +141,12 @@ Use `encodeAssetId()` when constructing an asset ID from its packed fields, and
 import { decodeAssetId, encodeAssetId } from "@gammaswap/v2-exchange-sdk";
 
 const assetId = encodeAssetId(
-        "12345678901234567890", // uint64 base asset ID
-        1, // market type
-        1_700_000_000, // start time in Unix seconds
-        900, // epoch period: 15 minutes
-        "50000000", // strike
-        0, // range
+  "12345678901234567890", // uint64 base asset ID
+  1, // market type
+  1_700_000_000, // start time in Unix seconds
+  900, // epoch period: 15 minutes
+  "50000000", // strike
+  0, // range
 );
 
 const decoded = decodeAssetId(assetId);

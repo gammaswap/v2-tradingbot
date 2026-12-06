@@ -292,7 +292,11 @@ export function validateRiskConfiguration(config = CFG): string[] {
     }
   }
 
-  for (const name of ["QUOTE_REPRICE_TICKS", "QUOTE_RESIZE_UNITS", "QUOTE_RESUME_QUIET_MS"] as const) {
+  for (const name of [
+    "QUOTE_REPRICE_TICKS",
+    "QUOTE_RESIZE_UNITS",
+    "QUOTE_RESUME_QUIET_MS",
+  ] as const) {
     if (!Number.isSafeInteger(config[name]) || config[name] <= 0) {
       errors.push(`${name} must be a positive safe integer`);
     }
