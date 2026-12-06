@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { inspect } from "node:util";
 import { ZeroHash, type Wallet } from "ethers";
 import { apiCancelOrder } from "../api/api.js";
 import { Logger } from "../utils/logger.js";
@@ -103,11 +104,14 @@ export class SharpMoveProtection {
           ZeroHash,
           INTENTS.nextNonce(),
         );
+
         const status =
           data && typeof data === "object" && "status" in data ? data.status : undefined;
         // Both responses allow reconciliation to check whether any orders remain.
         if (status !== "CANCELLED" && status !== "CANCEL_FAILED") {
-          throw new Error(`cancel-all returned ${status ?? "no status"}`);
+          const description =
+            status == null ? "no status" : typeof status === "string" ? status : inspect(status);
+          throw new Error(`cancel-all returned ${description}`);
         }
       } catch (error) {
         if (this.isCurrent(pause)) {
