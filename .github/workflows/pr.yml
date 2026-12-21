@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 jobs:
   compile-test:
@@ -17,7 +18,11 @@ jobs:
         with:
           node-version: 24
           cache: "pnpm"
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@gammaswap"
       - run: pnpm install --frozen-lockfile
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
       - name: Run Build
         run: pnpm run build
       - name: Run Tests
