@@ -35,3 +35,5 @@ jobs:
         run: pnpm format:check
       - name: Validate Package
         run: pnpm validate:package
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
