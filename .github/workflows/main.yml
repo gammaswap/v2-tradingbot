@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v6
       - name: Install pnpm
@@ -21,7 +22,11 @@ jobs:
         with:
           node-version: 24
           cache: "pnpm"
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@gammaswap"
       - run: pnpm install --frozen-lockfile
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
       - name: Run Build
         run: pnpm run build
       - name: Run Tests
@@ -34,3 +39,5 @@ jobs:
         run: pnpm format:check
       - name: Validate Package
         run: pnpm validate:package
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
