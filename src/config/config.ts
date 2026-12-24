@@ -642,8 +642,17 @@ function buildConfig() {
     LEVEL_SPACING_GROWTH: envNum("LEVEL_SPACING_GROWTH", 1.5),
     // Widen the growth-space ladder near expiry when oracle fair value is near 50%.
     QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: envNum("QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS", 60),
-    QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS: envNum("QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS", 250),
-    QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS: envNum("QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS", 150),
+    QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS: envNum(
+      "QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS",
+      250,
+    ),
+    // Distance on either side of 50% fair value where extra widening reaches zero.
+    // Each tick is 0.1 percentage points, so 150 ticks reaches zero at 35% and 65%.
+    // The default of 500 ticks spans 0% to 100%. Larger bands taper more slowly.
+    QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS: envNum(
+      "QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS",
+      500,
+    ),
     QUOTE_EXPIRY_WIDEN_EXPONENT: envNum("QUOTE_EXPIRY_WIDEN_EXPONENT", 2),
 
     // Signed inventory level the strategy aims to maintain, expressed in

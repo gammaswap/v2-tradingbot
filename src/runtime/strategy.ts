@@ -395,10 +395,11 @@ export function calculateExpiryWidenedSpacing(
   const maxSpacing = CFG.QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS * PROTOCOL_TICK_SIZE;
   const probabilityBand =
     (CFG.QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS * PROTOCOL_TICK_SIZE) / PROTOCOL_PRICE_SCALE;
-  const distance = Math.abs(probability - 0.5) / probabilityBand;
-  const nearFifty = 1 - Math.min(1, distance) ** 2;
+  const relativeDistance = Math.abs(probability - 0.5) / probabilityBand;
+  // With a 500-tick band, keep about one third of the available widening at 70% fair value.
+  const fairValueWeight = Math.max(0, 1 - relativeDistance) ** 2.17;
   const progress = clamp(1 - remainingSeconds / windowSeconds, 0, 1);
-  const weight = progress ** CFG.QUOTE_EXPIRY_WIDEN_EXPONENT * nearFifty;
+  const weight = progress ** CFG.QUOTE_EXPIRY_WIDEN_EXPONENT * fairValueWeight;
   return baseSpacing + (maxSpacing - baseSpacing) * weight;
 }
 

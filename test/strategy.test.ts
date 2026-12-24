@@ -63,13 +63,19 @@ describe("target quote ladder prices", () => {
     const bot = createBotContext({
       LEVEL_SPACING_NEAR: 25_000,
       QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: 60,
+      QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS: 500,
     });
     runWithBotContext(bot, () => {
       expect(calculateExpiryWidenedSpacing(60, 0.5)).toBe(25_000);
       expect(calculateExpiryWidenedSpacing(30, 0.5)).toBe(81_250);
       expect(calculateExpiryWidenedSpacing(0, 0.5)).toBe(250_000);
-      expect(calculateExpiryWidenedSpacing(0, 0.35)).toBe(25_000);
-      expect(calculateExpiryWidenedSpacing(0, 0.65)).toBe(25_000);
+      const fullWidening = 250_000 - 25_000;
+      const wideningAtSeventy = calculateExpiryWidenedSpacing(0, 0.7) - 25_000;
+      const wideningAtNinetyNine = calculateExpiryWidenedSpacing(0, 0.99) - 25_000;
+      expect(wideningAtSeventy / fullWidening).toBeCloseTo(0.33);
+      expect(wideningAtNinetyNine / fullWidening).toBeCloseTo(0.0002, 4);
+      expect(calculateExpiryWidenedSpacing(0, 0)).toBe(25_000);
+      expect(calculateExpiryWidenedSpacing(0, 1)).toBe(25_000);
       const targets = buildGrowthSpaceLadderPrices(500_000, null, 250_000);
       expect(targets.bids[0]).toBe(250_000);
       expect(targets.asks[0]).toBe(750_000);
