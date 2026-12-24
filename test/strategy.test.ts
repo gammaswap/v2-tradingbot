@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { CFG } from "../src/config/config.js";
+import { createBotContext, runWithBotContext } from "../src/runtime/context.js";
 import { STATE } from "../src/runtime/state.js";
 import { encodeAssetId } from "../src/utils/assetIdUtils.js";
 import type { Asset } from "../src/utils/types.js";
@@ -11,6 +12,7 @@ import {
   LADDER_PRICE_MODEL,
   capOrderSizeByMargin,
   calculateBidAndAsk,
+  calculateExpiryWidenedSpacing,
   calculateCurrentRiskAversion,
   calculateInventorySkew,
   calculateTotalSizes,
@@ -57,6 +59,29 @@ afterEach(() => {
 });
 
 describe("target quote ladder prices", () => {
+  it("widens the innermost growth-space spacing toward the cap near expiry and 50%", () => {
+    const bot = createBotContext({
+      LEVEL_SPACING_NEAR: 25_000,
+      QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: 60,
+      QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS: 500,
+    });
+    runWithBotContext(bot, () => {
+      expect(calculateExpiryWidenedSpacing(60, 0.5)).toBe(25_000);
+      expect(calculateExpiryWidenedSpacing(30, 0.5)).toBe(81_250);
+      expect(calculateExpiryWidenedSpacing(0, 0.5)).toBe(250_000);
+      const fullWidening = 250_000 - 25_000;
+      const wideningAtSeventy = calculateExpiryWidenedSpacing(0, 0.7) - 25_000;
+      const wideningAtNinetyNine = calculateExpiryWidenedSpacing(0, 0.99) - 25_000;
+      expect(wideningAtSeventy / fullWidening).toBeCloseTo(0.33);
+      expect(wideningAtNinetyNine / fullWidening).toBeCloseTo(0.0002, 4);
+      expect(calculateExpiryWidenedSpacing(0, 0)).toBe(25_000);
+      expect(calculateExpiryWidenedSpacing(0, 1)).toBe(25_000);
+      const targets = buildGrowthSpaceLadderPrices(500_000, null, 250_000);
+      expect(targets.bids[0]).toBe(250_000);
+      expect(targets.asks[0]).toBe(750_000);
+    });
+  });
+
   it("builds sorted equidistant slots from calculated prices toward the book/reference bounds", () => {
     const originalLevels = CFG.LEVELS_PER_SIDE;
     (CFG as any).LEVELS_PER_SIDE = 3;

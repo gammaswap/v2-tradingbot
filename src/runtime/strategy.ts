@@ -98,16 +98,30 @@ export function shouldPauseForAggression(book: BookSnapshot | null = STATE.book)
   return !hasFreshFairValue() && !hasFreshBook(book);
 }
 
+export function quotePriceMoved(
+  previousPrice: number,
+  newPrice: number,
+  side: Side,
+  repriceOutward: boolean,
+): boolean {
+  const change = newPrice - previousPrice;
+  const outwardChange = side === "buy" ? -change : change;
+  return (
+    Math.abs(change) >= CFG.QUOTE_REPRICE_TICKS * PROTOCOL_TICK_SIZE ||
+    (repriceOutward && outwardChange >= PROTOCOL_TICK_SIZE)
+  );
+}
+
 export function shouldCancelReplace(
   order: PendingOrder,
   newPrice: number,
   newSize: number,
+  repriceOutward = false,
 ): boolean {
-  const repriceThreshold = CFG.QUOTE_REPRICE_TICKS * PROTOCOL_TICK_SIZE;
   const sizeThreshold = CFG.QUOTE_RESIZE_UNITS * PROTOCOL_LOT_SIZE;
 
   return (
-    Math.abs(order.price - newPrice) >= repriceThreshold ||
+    quotePriceMoved(order.price, newPrice, order.side, repriceOutward) ||
     Math.abs(order.size - newSize) >= sizeThreshold
   );
 }
@@ -370,16 +384,36 @@ export function nearestOrderAtPrice(
   return null;
 }
 
+export function calculateExpiryWidenedSpacing(
+  remainingSeconds: number,
+  probability: number,
+): number {
+  const baseSpacing = CFG.LEVEL_SPACING_NEAR;
+  const windowSeconds = CFG.QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS;
+  if (windowSeconds === 0 || remainingSeconds >= windowSeconds) return baseSpacing;
+
+  const maxSpacing = CFG.QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS * PROTOCOL_TICK_SIZE;
+  const probabilityBand =
+    (CFG.QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS * PROTOCOL_TICK_SIZE) / PROTOCOL_PRICE_SCALE;
+  const relativeDistance = Math.abs(probability - 0.5) / probabilityBand;
+  // With a 500-tick band, keep about one third of the available widening at 70% fair value.
+  const fairValueWeight = Math.max(0, 1 - relativeDistance) ** 2.17;
+  const progress = clamp(1 - remainingSeconds / windowSeconds, 0, 1);
+  const weight = progress ** CFG.QUOTE_EXPIRY_WIDEN_EXPONENT * fairValueWeight;
+  return baseSpacing + (maxSpacing - baseSpacing) * weight;
+}
+
 export function buildGrowthSpaceLadderPrices(
   mid: number,
   book: BookSnapshot | null = null,
+  nearSpacing = CFG.LEVEL_SPACING_NEAR,
 ): { bids: number[]; asks: number[] } {
   logger.debug("===============buildTargetLadderPrices:start==================");
   const bidPrices = new Set<number>();
   const askPrices = new Set<number>();
   const bestAsk = book?.asks[0]?.price ?? null;
   const bestBid = book?.bids[0]?.price ?? null;
-  let spacing = CFG.LEVEL_SPACING_NEAR;
+  let spacing = nearSpacing;
   logger.debug("mid:", mid);
   logger.debug("spacing:", spacing);
 
@@ -501,6 +535,7 @@ export function buildTargetLadderPrices(
   ask: number,
   model: LadderPriceModel = LADDER_PRICE_MODEL.EQUIDISTANT,
   ownOrderIds?: ReadonlySet<string>,
+  nearSpacing = CFG.LEVEL_SPACING_NEAR,
 ): { bids: number[]; asks: number[] } {
   if (model === LADDER_PRICE_MODEL.EQUIDISTANT) {
     return buildEquidistantLadderPrices(book, refPrice, bid, ask, ownOrderIds);
@@ -508,7 +543,7 @@ export function buildTargetLadderPrices(
 
   if (model === LADDER_PRICE_MODEL.GROWTH_SPACE) {
     const calculatedMid = ((bid + ask) / 2) * PROTOCOL_PRICE_SCALE;
-    return buildGrowthSpaceLadderPrices(calculatedMid, book);
+    return buildGrowthSpaceLadderPrices(calculatedMid, book, nearSpacing);
   }
 
   throw new Error(`unsupported ladder price model: ${String(model)}`);

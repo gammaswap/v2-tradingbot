@@ -47,6 +47,9 @@ import {
   calculateBidAndAsk,
   calculateInventorySkew,
   calculateTotalSizes,
+  calculateRemainingEpochSeconds,
+  calculateExpiryWidenedSpacing,
+  quotePriceMoved,
 } from "./strategy.js";
 import { Wallet, ZeroHash } from "ethers";
 import { markFairValueStale, refreshFairValueFromCachedOracle } from "./fairValue.js";
@@ -446,19 +449,35 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
   const ownOrderIds = new Set(STATE.pending.keys());
   const bookMid = midPrice(book, ownOrderIds);
   const refPrice = referencePrice(book, ownOrderIds);
-  const gamma = calculateCurrentRiskAversion(STATE.asset!);
+  const asset = STATE.asset!;
+  const timestampMs = nowMs();
+  const gamma = calculateCurrentRiskAversion(asset, timestampMs);
   const inventorySkew = calculateInventorySkew(gamma, STATE.invBase, refPrice);
   const calculatedBidAsk = calculateBidAndAsk(refPrice, inventorySkew, CFG.LOGIT_HALF_SPREAD);
   const calculatedMid = (calculatedBidAsk.bid + calculatedBidAsk.ask) / 2;
+  const model =
+    CFG.LADDER_PRICE_MODEL === LADDER_PRICE_MODEL.GROWTH_SPACE
+      ? LADDER_PRICE_MODEL.GROWTH_SPACE
+      : LADDER_PRICE_MODEL.EQUIDISTANT;
+  const fairValue = STATE.fairValue;
+  const nearSpacing =
+    model === LADDER_PRICE_MODEL.GROWTH_SPACE &&
+    CFG.QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS > 0 &&
+    fairValue &&
+    hasFreshFairValue()
+      ? calculateExpiryWidenedSpacing(
+          calculateRemainingEpochSeconds(asset, timestampMs).remainingSeconds,
+          fairValue.probability,
+        )
+      : CFG.LEVEL_SPACING_NEAR;
   const calculatedTargets = buildTargetLadderPrices(
     book,
     refPrice,
     calculatedBidAsk.bid,
     calculatedBidAsk.ask,
-    CFG.LADDER_PRICE_MODEL === LADDER_PRICE_MODEL.GROWTH_SPACE
-      ? LADDER_PRICE_MODEL.GROWTH_SPACE
-      : LADDER_PRICE_MODEL.EQUIDISTANT,
+    model,
     ownOrderIds,
+    nearSpacing,
   );
 
   return {
@@ -469,14 +488,19 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
     calculatedBidAsk,
     calculatedMid,
     calculatedTargets,
+    repriceOutward: nearSpacing > CFG.LEVEL_SPACING_NEAR,
   };
 }
 
-function quotePricesMoved(previous: readonly number[], current: readonly number[]): boolean {
-  const repriceThreshold = CFG.QUOTE_REPRICE_TICKS * PROTOCOL_TICK_SIZE;
+function quotePricesMoved(
+  previous: readonly number[],
+  current: readonly number[],
+  side: "buy" | "sell",
+  repriceOutward: boolean,
+): boolean {
   return (
     previous.length !== current.length ||
-    previous.some((price, index) => Math.abs(price - current[index]) >= repriceThreshold)
+    previous.some((price, index) => quotePriceMoved(price, current[index], side, repriceOutward))
   );
 }
 
@@ -650,6 +674,7 @@ export async function runQuoteMaintenance(
     calculatedBidAsk,
     calculatedMid,
     calculatedTargets,
+    repriceOutward,
   } = calculateMakerQuotePrices(book);
   logger.debug(
     "book >> bids:",
@@ -708,12 +733,12 @@ export async function runQuoteMaintenance(
     cancelReplaces: buyCancelReplaces,
     cancels: buyCancels,
     newOrders: buyNewOrders,
-  } = planOrders(pendingBids, targetBidPrices, bidSizes, "buy");
+  } = planOrders(pendingBids, targetBidPrices, bidSizes, "buy", undefined, repriceOutward);
   const {
     cancelReplaces: sellCancelReplaces,
     cancels: sellCancels,
     newOrders: sellNewOrders,
-  } = planOrders(pendingSells, targetAskPrices, askSizes, "sell");
+  } = planOrders(pendingSells, targetAskPrices, askSizes, "sell", undefined, repriceOutward);
 
   const checkBatch = (): "current" | "reprice" | "paused" => {
     const currentBook = STATE.book;
@@ -731,8 +756,18 @@ export async function runQuoteMaintenance(
     if (STATE.invBase !== batchInventory) return "reprice";
     const latest = calculateMakerQuotePrices(currentBook);
     if (
-      quotePricesMoved(targetBidPrices, latest.calculatedTargets.bids) ||
-      quotePricesMoved(targetAskPrices, latest.calculatedTargets.asks)
+      quotePricesMoved(
+        targetBidPrices,
+        latest.calculatedTargets.bids,
+        "buy",
+        latest.repriceOutward,
+      ) ||
+      quotePricesMoved(
+        targetAskPrices,
+        latest.calculatedTargets.asks,
+        "sell",
+        latest.repriceOutward,
+      )
     ) {
       return "reprice";
     }

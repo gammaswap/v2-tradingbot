@@ -78,6 +78,10 @@ export type TradingBotOptions = {
     ladderModel?: "equidistant" | "growth-space";
     levelSpacingNear?: number;
     levelSpacingGrowth?: number;
+    expiryWidenWindowSeconds?: number;
+    expiryWidenMaxHalfSpreadTicks?: number;
+    expiryWidenFairValueBandTicks?: number;
+    expiryWidenExponent?: number;
     logitHalfSpread?: number;
     quoteSizeConcavity?: number;
   };
@@ -292,6 +296,10 @@ function getOptionOverrides(options: TradingBotOptions): Record<string, unknown>
     QUOTE_SIZE_CONCAVITY: options.quote?.quoteSizeConcavity,
     LEVEL_SPACING_NEAR: options.quote?.levelSpacingNear,
     LEVEL_SPACING_GROWTH: options.quote?.levelSpacingGrowth,
+    QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: options.quote?.expiryWidenWindowSeconds,
+    QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS: options.quote?.expiryWidenMaxHalfSpreadTicks,
+    QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS: options.quote?.expiryWidenFairValueBandTicks,
+    QUOTE_EXPIRY_WIDEN_EXPONENT: options.quote?.expiryWidenExponent,
     MAX_CONTRACT_EXPOSURE_PCT: options.risk?.maxContractExposurePct,
     MAX_CAPITAL_EXPOSURE_PERCENT: options.risk?.maxCapitalExposurePct,
     BASE_RESERVE_MIN: options.risk?.baseReserveMin,

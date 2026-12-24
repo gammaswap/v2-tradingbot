@@ -917,6 +917,45 @@ describe("active quote batches", () => {
     apiCancelReplaceOrder.mockResolvedValue(replaced);
   });
 
+  it("reschedules expiry widening and replaces a resting quote one tick farther out", async () => {
+    Object.assign(botContext.config, {
+      LADDER_PRICE_MODEL: 2,
+      LEVELS_PER_SIDE: 1,
+      LEVEL_SPACING_NEAR: 25_000,
+      QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: 60,
+      QUOTE_LOOP_MS: 10_000,
+      QUOTE_JITTER_MS: 0,
+      QUOTE_REPRICE_TICKS: 10,
+      QUOTE_RESIZE_UNITS: 1_000,
+    });
+    vi.setSystemTime(1_700_000_870_000);
+    setFairValue(500_000);
+    addPendingBuy("resting", 419_000);
+    const localBook = createLocalOrderBookState(123n);
+    installBookSnapshot(localBook, botContext.state.book!);
+    const context = {
+      wallet,
+      localBook,
+      queue: new RuntimeEventQueue(),
+      privateStream: liveStream(),
+      bookReady: true,
+      assetReady: true,
+      nextPrivateRefresh: Infinity,
+      nextEpochCheck: Infinity,
+      epochRefreshRequested: false,
+      nextQuote: 0,
+      nextAggression: Infinity,
+      balanceRefreshPending: false,
+    };
+
+    const step = runWithBotContext(botContext, () => runCoordinatorStep(context));
+    await vi.advanceTimersByTimeAsync(0);
+    await step;
+
+    expect(apiCancelReplaceOrder.mock.calls[0]?.[1]).toMatchObject({ price: 418_000 });
+    expect(context.nextQuote).toBe(Date.now() + 1_000);
+  });
+
   describe("placements alongside pending cancellations", () => {
     function setup(balance = 1_000_000_000n, price = 300_000) {
       const state = botContext.state;
