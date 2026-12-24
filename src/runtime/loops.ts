@@ -756,8 +756,18 @@ export async function runQuoteMaintenance(
     if (STATE.invBase !== batchInventory) return "reprice";
     const latest = calculateMakerQuotePrices(currentBook);
     if (
-      quotePricesMoved(targetBidPrices, latest.calculatedTargets.bids, "buy", latest.repriceOutward) ||
-      quotePricesMoved(targetAskPrices, latest.calculatedTargets.asks, "sell", latest.repriceOutward)
+      quotePricesMoved(
+        targetBidPrices,
+        latest.calculatedTargets.bids,
+        "buy",
+        latest.repriceOutward,
+      ) ||
+      quotePricesMoved(
+        targetAskPrices,
+        latest.calculatedTargets.asks,
+        "sell",
+        latest.repriceOutward,
+      )
     ) {
       return "reprice";
     }

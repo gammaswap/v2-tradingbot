@@ -449,7 +449,10 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     context.nextQuote =
       result === "reprice"
         ? nowMs()
-        : Math.min(now + jitter(CFG.QUOTE_LOOP_MS, CFG.QUOTE_JITTER_MS), nextExpiryWidenQuoteAt(now));
+        : Math.min(
+            now + jitter(CFG.QUOTE_LOOP_MS, CFG.QUOTE_JITTER_MS),
+            nextExpiryWidenQuoteAt(now),
+          );
   }
 
   if (tradingEnabled && CFG.IS_TAKER && now >= context.nextAggression) {
