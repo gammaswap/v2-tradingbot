@@ -7,6 +7,7 @@ import {
   PROTOCOL_MIN_SIZE,
   PROTOCOL_MAX_SIZE,
   PROTOCOL_LOT_SIZE,
+  PROTOCOL_TICK_SIZE,
 } from "../utils/protocolPrice.js";
 
 const DEFAULT_ASSET_ID = "261336857817713630688382311349658711122006440411137";
@@ -325,6 +326,32 @@ export function validateRiskConfiguration(config = CFG): string[] {
     errors.push("LEVEL_SPACING_GROWTH must be a finite number at least 1");
   }
 
+  const wideningWindow = config.QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS;
+  if (!Number.isSafeInteger(wideningWindow) || wideningWindow < 0) {
+    errors.push("QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS must be a non-negative safe integer");
+  }
+  for (const name of [
+    "QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS",
+    "QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS",
+  ] as const) {
+    if (!Number.isSafeInteger(config[name]) || config[name] < 1 || config[name] > 500) {
+      errors.push(`${name} must be an integer between 1 and 500`);
+    }
+  }
+  if (
+    wideningWindow > 0 &&
+    config.LADDER_PRICE_MODEL === 2 &&
+    config.QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS * PROTOCOL_TICK_SIZE < config.LEVEL_SPACING_NEAR
+  ) {
+    errors.push("QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS must cover LEVEL_SPACING_NEAR");
+  }
+  if (
+    !Number.isFinite(config.QUOTE_EXPIRY_WIDEN_EXPONENT) ||
+    config.QUOTE_EXPIRY_WIDEN_EXPONENT < 1
+  ) {
+    errors.push("QUOTE_EXPIRY_WIDEN_EXPONENT must be a finite number at least 1");
+  }
+
   if (!Number.isFinite(config.INV_TARGET)) {
     errors.push("INV_TARGET must be a finite number");
   }
@@ -613,6 +640,11 @@ function buildConfig() {
     // This is a dimensionless strategy parameter, not a price denomination.
     // Used when choosing growth-space model (model 2)
     LEVEL_SPACING_GROWTH: envNum("LEVEL_SPACING_GROWTH", 1.5),
+    // Widen the growth-space ladder near expiry when oracle fair value is near 50%.
+    QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: envNum("QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS", 60),
+    QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS: envNum("QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS", 250),
+    QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS: envNum("QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS", 150),
+    QUOTE_EXPIRY_WIDEN_EXPONENT: envNum("QUOTE_EXPIRY_WIDEN_EXPONENT", 2),
 
     // Signed inventory level the strategy aims to maintain, expressed in
     // protocol size units. Zero targets a neutral position; positive values

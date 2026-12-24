@@ -283,6 +283,24 @@ growth-space distance, while `LEVEL_SPACING_GROWTH` controls how quickly later
 levels spread out. These spacing settings have no effect when using the
 equidistant model.
 
+For growth-space maker quotes, these settings widen the distance of the
+innermost target from the quote center when fresh oracle fair value is near 50%
+and expiration is close:
+
+```env
+QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS=60
+QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS=250
+QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS=150
+QUOTE_EXPIRY_WIDEN_EXPONENT=2
+```
+
+The window defaults to zero, which disables widening. The example approaches
+a 25¢ half-spread at 50% fair value just before expiry and fades to the base
+spacing at 35% and 65%. The cap applies to the innermost target before tick
+rounding and price filters. In the widening window the bot checks spacing each
+second, and while widening is active an outward move of one tick can qualify
+for replacement.
+
 The ladder range is constrained by the reference price, the usable book
 midpoint, and the protocol limits:
 

@@ -26,7 +26,7 @@ import {
   runMarketDataLoop,
   type PrivateStream,
 } from "./marketData.js";
-import { hasFreshFairValue, shouldPauseForFairValue } from "./strategy.js";
+import { hasFreshFairValue, LADDER_PRICE_MODEL, shouldPauseForFairValue } from "./strategy.js";
 import { canTradeCurrentAsset, isCurrentEpochExpired } from "./tradingGuards.js";
 import {
   closeOrderBook,
@@ -41,6 +41,22 @@ const logger = new Logger("coordinator");
 
 const EPOCH_CHECK_MS = 1_000;
 const SHARP_MOVE_VERIFICATION_RETRY_MS = 5_000;
+
+function nextExpiryWidenQuoteAt(now: number): number {
+  const windowSeconds = CFG.QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS;
+  if (
+    windowSeconds === 0 ||
+    CFG.LADDER_PRICE_MODEL !== LADDER_PRICE_MODEL.GROWTH_SPACE ||
+    !STATE.asset
+  ) {
+    return Infinity;
+  }
+
+  const expiresAt = Number(STATE.asset.expiration) * 1_000;
+  // Quote spacing uses whole seconds remaining. Wake on the next boundary.
+  const nextSecond = (Math.floor(now / 1_000) + 1) * 1_000;
+  return Math.min(expiresAt, Math.max(nextSecond, expiresAt - windowSeconds * 1_000));
+}
 
 export type CoordinatorStepContext = {
   wallet: Wallet;
@@ -431,7 +447,9 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
       await cancelQuotesWhileStale(wallet);
     }
     context.nextQuote =
-      result === "reprice" ? nowMs() : now + jitter(CFG.QUOTE_LOOP_MS, CFG.QUOTE_JITTER_MS);
+      result === "reprice"
+        ? nowMs()
+        : Math.min(now + jitter(CFG.QUOTE_LOOP_MS, CFG.QUOTE_JITTER_MS), nextExpiryWidenQuoteAt(now));
   }
 
   if (tradingEnabled && CFG.IS_TAKER && now >= context.nextAggression) {
