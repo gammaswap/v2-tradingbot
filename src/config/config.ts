@@ -647,8 +647,15 @@ function buildConfig() {
       250,
     ),
     // Distance on either side of 50% fair value where extra widening reaches zero.
-    // Each tick is 0.1 percentage points, so 150 ticks reaches zero at 35% and 65%.
-    // The default of 500 ticks spans 0% to 100%. Larger bands taper more slowly.
+    // Each tick is 0.1 percentage points. Larger bands taper more slowly.
+    // Band (ticks) | Zero widening at | Extra widening retained at 70% fair value
+    // 100          | 40% and 60%      | 0%
+    // 200          | 30% and 70%      | 0%
+    // 300          | 20% and 80%      | 9.2%
+    // 400          | 10% and 90%      | 22.2%
+    // 500          | 0% and 100%      | 33.0%
+    // The percentages are relative to the extra widening at 50% fair value
+    // with the same time remaining before expiration.
     QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS: envNum(
       "QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS",
       500,
