@@ -34,6 +34,12 @@ import {
 } from "./context.js";
 import { startControlServer, type ControlServer } from "./controlServer.js";
 import { LADDER_PRICE_MODEL } from "./strategy.js";
+import {
+  clearFlattenPause,
+  defaultFlattenPausePath,
+  hasFlattenPause,
+  saveFlattenPause,
+} from "./flattenPause.js";
 
 const logger = new Logger("tradingBot");
 
@@ -58,6 +64,8 @@ export type TradingBotOptions = {
   };
   assetId: string;
   controlSocketPath?: string;
+  /** Path to the persistent flatten pause marker. Defaults to the user's state directory. */
+  flattenPausePath?: string;
   chainId: number;
   contracts: ContractAddresses;
   orderbookWsUrl?: string;
@@ -179,6 +187,10 @@ export type TradingBotStatus = {
  */
 export function validateTradingBotOptions(options: TradingBotOptions): string[] {
   const errors: string[] = [];
+
+  if (options.flattenPausePath !== undefined && !options.flattenPausePath.trim()) {
+    errors.push("flattenPausePath must be a non-empty path");
+  }
 
   if (!options.wallet || !isAddress(options.wallet.address)) {
     errors.push("wallet must have a valid address");
@@ -346,6 +358,7 @@ export class TradingBot {
   private readonly sharpMove: SharpMoveProtection;
   private readonly context: BotContext;
   private readonly controlSocketPath?: string;
+  private readonly flattenPausePath?: string;
   private readonly abortController = new AbortController();
   private coordinatorPromise: Promise<void> | null = null;
   private shutdownPromise: Promise<void> | null = null;
@@ -367,6 +380,16 @@ export class TradingBot {
     this.wallet = options.wallet;
     this.sharpMove = new SharpMoveProtection(this.wallet);
     this.controlSocketPath = options.controlSocketPath;
+    this.flattenPausePath =
+      options.flattenPausePath ??
+      (options.controlSocketPath
+        ? defaultFlattenPausePath(
+            options.controlSocketPath,
+            options.chainId,
+            this.wallet.address,
+            BigInt(options.assetId).toString(),
+          )
+        : undefined);
     this.context = createBotContext(getOptionOverrides(options));
     this.context.state.account = this.wallet.address;
 
@@ -393,6 +416,15 @@ export class TradingBot {
     STATE.asset = asset;
     STATE.epoch = asset.epoch;
     initializePeriodLength(STATE, asset.assetId);
+    if (this.flattenPausePath && hasFlattenPause(this.flattenPausePath)) {
+      STATE.flatten = {
+        phase: "paused",
+        epoch: STATE.epoch,
+        nextAttemptAt: Infinity,
+        reason: "Restored after restart. Use flatten start to close or flatten resume to trade.",
+      };
+      logger.info("restored flatten pause", { epoch: STATE.epoch.toString() });
+    }
 
     await cleanUpAllOrders(this.wallet);
     await sleep(3_000);
@@ -549,21 +581,23 @@ export class TradingBot {
     if (options.limitPrice < config.HARD_MIN_PRICE || options.limitPrice > config.HARD_MAX_PRICE) {
       throw new Error("flatten price limit is outside the bot's configured price bounds");
     }
-    startFlatten(state, queue, options);
+    const path = this.flattenPausePath;
+    startFlatten(state, queue, options, path ? () => saveFlattenPause(path) : undefined);
   }
 
   private getFlattenStatus(): Record<string, unknown> {
     const { state } = this.context;
     const flatten = state.flatten;
+    const limits = flatten?.phase === "paused" ? null : flatten;
     const epoch = flatten?.epoch ?? state.epoch;
     const position = epoch === state.epoch ? state : state.settlingEpochs.get(epoch)?.state;
     return {
       phase: flatten?.phase ?? "inactive",
       epoch: epoch.toString(),
       remainingInventory: position?.inventorySeq?.epoch === epoch ? position.invBase : null,
-      side: flatten?.side ?? null,
-      limitTicks: flatten ? flatten.limitPrice / PROTOCOL_TICK_SIZE : null,
-      maxLots: flatten ? flatten.maxSize / PROTOCOL_LOT_SIZE : null,
+      side: limits?.side ?? null,
+      limitTicks: limits ? limits.limitPrice / PROTOCOL_TICK_SIZE : null,
+      maxLots: limits ? limits.maxSize / PROTOCOL_LOT_SIZE : null,
       reason: flatten?.reason ?? null,
     };
   }
@@ -592,6 +626,7 @@ export class TradingBot {
     );
     if (blocker) throw new Error(`cannot resume: ${blocker}`);
 
+    if (this.flattenPausePath) clearFlattenPause(this.flattenPausePath);
     state.flatten = null;
     queue.publish({ type: "flatten-changed" });
   }

@@ -22,6 +22,14 @@ afterEach(() => {
   vi.resetModules();
 });
 
+it("forwards an explicit flatten pause marker path", async () => {
+  vi.stubEnv("FLATTEN_PAUSE_PATH", "/var/lib/gammaswap/maker1.paused");
+  const { createBotOptionsFromEnvironment } = await import("../src/app/createBotOptionsFromEnv.js");
+  expect(createBotOptionsFromEnvironment().flattenPausePath).toBe(
+    "/var/lib/gammaswap/maker1.paused",
+  );
+});
+
 it.each([
   [undefined, 5_000],
   ["300000", 300_000],

@@ -74,8 +74,15 @@ export type FlattenState = FlattenOptions & {
   reason?: string;
 };
 
+export type RestoredFlattenPause = {
+  epoch: bigint;
+  phase: "paused";
+  nextAttemptAt: number;
+  reason: string;
+};
+
 export type RuntimeState = {
-  flatten: FlattenState | null;
+  flatten: FlattenState | RestoredFlattenPause | null;
   makerQuoteReference: { epoch: bigint; price: number } | null;
   ladderNearTicksOverride: number | null;
   ladderSpacingRevision: number;
@@ -217,10 +224,14 @@ export function startFlatten(
   state: RuntimeState,
   queue: RuntimeEventQueue,
   options: FlattenOptions,
+  persistPause?: () => void,
 ): void {
-  if (state.flatten !== null) throw new Error("flatten mode is already active");
+  if (state.flatten !== null && state.flatten.phase !== "paused") {
+    throw new Error("flatten mode is already active");
+  }
   assertProtocolPrice(options.limitPrice, "flatten price limit");
   assertProtocolSize(options.maxSize, "flatten maximum size");
+  persistPause?.();
 
   state.flatten = { ...options, epoch: state.epoch, phase: "draining", nextAttemptAt: 0 };
   queue.publish({ type: "flatten-changed" });

@@ -1212,79 +1212,86 @@ describe("active quote batches", () => {
     },
   );
 
-  it("reconciles a partial IOC before closing only the remainder and stays paused once flat", async () => {
-    const state = botContext.state;
-    const context = flattenCoordinatorContext();
-    const step = async (advanceMs = 0) => {
-      const task = runWithBotContext(botContext, () => runCoordinatorStep(context));
-      await vi.advanceTimersByTimeAsync(advanceMs);
-      await task;
-    };
-    botContext.config.BOOK_STALE_MS = 60_000;
-    state.bookUpdatedAtMs = Date.now();
-    state.book!.bids.push({ price: 400_000, size: 10_000_000, orderCount: 1, orders: [] });
-    startFlatten(state, context.queue, { side: "sell", limitPrice: 400_000, maxSize: 5_000_000 });
-    const flatten = state.flatten!;
-    const position = {
-      assetId: 123n,
-      epoch: 4n,
-      bookSeqId: 3n,
-      size: 5_000_000n,
-      side: false,
-      txId: 3n,
-    };
-    apiGetPosition.mockImplementation(async () => ({ ...position }));
-    apiGetBalance.mockResolvedValue({ balance: 1_000_000_000n, pending: 0n, txId: 3n });
-    apiGetPending.mockResolvedValue({ assetId: 123n, epoch: 4n, seqId: 3n, buys: [], sells: [] });
-    apiSendOrder
-      .mockImplementationOnce(async (_wallet, _order, prepare) => {
-        prepare("first-close");
-        return { request: { orderHash: "first-close" }, data: { status: "PARTIALLY_FILLED" } };
-      })
-      .mockImplementationOnce(async (_wallet, _order, prepare) => {
-        prepare("second-close");
-        return { request: { orderHash: "second-close" }, data: { status: "FILLED" } };
-      });
-    const receipt = {
-      hash: "first-close",
-      kind: "placement",
-      processingStatus: "completed",
-      outcome: "accepted",
-    };
-    apiGetOrderStatus
-      .mockResolvedValueOnce({
-        ...receipt,
-        order: { hash: "first-close", status: "partially-filled", remainingSize: 3_000_000n },
-      })
-      .mockResolvedValue({
-        ...receipt,
-        order: { hash: "first-close", status: "cancelled", remainingSize: 0n },
-      });
+  it.each(["partial fill", "transport failure"])(
+    "reconciles a close with %s before retrying and stays paused once flat",
+    async (firstResponse) => {
+      const state = botContext.state;
+      const context = flattenCoordinatorContext();
+      const step = async (advanceMs = 0) => {
+        const task = runWithBotContext(botContext, () => runCoordinatorStep(context));
+        await vi.advanceTimersByTimeAsync(advanceMs);
+        await task;
+      };
+      botContext.config.BOOK_STALE_MS = 60_000;
+      state.bookUpdatedAtMs = Date.now();
+      state.book!.bids.push({ price: 400_000, size: 10_000_000, orderCount: 1, orders: [] });
+      startFlatten(state, context.queue, { side: "sell", limitPrice: 400_000, maxSize: 5_000_000 });
+      const flatten = state.flatten!;
+      const position = {
+        assetId: 123n,
+        epoch: 4n,
+        bookSeqId: 3n,
+        size: 5_000_000n,
+        side: false,
+        txId: 3n,
+      };
+      apiGetPosition.mockImplementation(async () => ({ ...position }));
+      apiGetBalance.mockResolvedValue({ balance: 1_000_000_000n, pending: 0n, txId: 3n });
+      apiGetPending.mockResolvedValue({ assetId: 123n, epoch: 4n, seqId: 3n, buys: [], sells: [] });
+      apiSendOrder
+        .mockImplementationOnce(async (_wallet, _order, prepare) => {
+          prepare("first-close");
+          if (firstResponse === "transport failure")
+            throw new Error("connection closed after submission");
+          return { request: { orderHash: "first-close" }, data: { status: "PARTIALLY_FILLED" } };
+        })
+        .mockImplementationOnce(async (_wallet, _order, prepare) => {
+          prepare("second-close");
+          return { request: { orderHash: "second-close" }, data: { status: "FILLED" } };
+        });
+      const receipt = {
+        hash: "first-close",
+        kind: "placement",
+        processingStatus: "completed",
+        outcome: "accepted",
+      };
+      apiGetOrderStatus
+        .mockResolvedValueOnce({
+          ...receipt,
+          order: { hash: "first-close", status: "partially-filled", remainingSize: 3_000_000n },
+        })
+        .mockResolvedValue({
+          ...receipt,
+          order: { hash: "first-close", status: "cancelled", remainingSize: 0n },
+        });
 
-    await step();
-    await step();
-    expect(apiSendOrder.mock.calls.map(([, order]) => order.size)).toEqual([5_000_000]);
-    expect(flatten.phase).toBe("draining");
+      await step();
+      await step();
+      expect(apiSendOrder.mock.calls.map(([, order]) => order.size)).toEqual([5_000_000]);
+      expect(flatten.phase).toBe("draining");
 
-    position.size = 3_000_000n;
-    await step(1_000);
-    expect(flatten.phase).toBe("draining");
-    expect(apiSendOrder).toHaveBeenCalledOnce();
+      position.size = 3_000_000n;
+      await step(1_000);
+      expect(flatten.phase).toBe("draining");
+      expect(apiSendOrder).toHaveBeenCalledOnce();
 
-    await step(1_000);
-    expect(flatten.phase).toBe("closing");
-    await step();
-    expect(apiSendOrder.mock.calls.map(([, order]) => order.size)).toEqual([5_000_000, 3_000_000]);
-    expect(flatten.phase).toBe("draining");
+      await step(1_000);
+      expect(flatten.phase).toBe("closing");
+      await step();
+      expect(apiSendOrder.mock.calls.map(([, order]) => order.size)).toEqual([
+        5_000_000, 3_000_000,
+      ]);
+      expect(flatten.phase).toBe("draining");
 
-    position.size = 0n;
-    await step(1_000);
-    await step();
-    expect(flatten.phase).toBe("flat");
-    context.queue.publish({ type: "oracle-state-changed" });
-    await step();
-    expect(apiSendOrder).toHaveBeenCalledTimes(2);
-  });
+      position.size = 0n;
+      await step(1_000);
+      await step();
+      expect(flatten.phase).toBe("flat");
+      context.queue.publish({ type: "oracle-state-changed" });
+      await step();
+      expect(apiSendOrder).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("drops a close order if the confirmed position shrinks before submission", async () => {
     const state = botContext.state;

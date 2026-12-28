@@ -181,10 +181,18 @@ Run one `start` command. It pauses normal trading, cancels resting orders, and
 starts closing the position at the specified price limit. `--max-lots` caps
 each attempt. The bot also applies its configured order-size limits. Status
 reports the target epoch, signed remaining inventory in protocol size units,
-the phase (`inactive`, `draining`, `closing`, `flat`, or `blocked`), and any reason the bot
-is waiting. After confirming a flat position, the process stays paused until
+the phase (`inactive`, `draining`, `closing`, `flat`, `blocked`, or `paused`), and any reason the bot
+is waiting. After confirming a flat position, the bot stays paused until
 `resume`. Resuming requires reconciled orders and inventory and can re-enable
-trading with a remaining position. A process restart clears flatten mode.
+trading with a remaining position.
+
+The bot saves a pause marker before acknowledging `start`. On restart it
+reports `paused` and reconciles orders and inventory. Send a fresh `start` with
+closing limits to continue flattening, or `resume` to clear the marker and
+return to normal trading. The bot stores the marker under
+`$XDG_STATE_HOME/gammaswap/v2-tradingbot` (default `$HOME/.local/state/gammaswap/v2-tradingbot`),
+keyed by socket name, chain, wallet, and asset. Set `FLATTEN_PAUSE_PATH` to use a
+specific persistent file, or pass `flattenPausePath` when embedding the bot.
 
 By default sockets are created under `/tmp` with this naming pattern:
 `/tmp/gammaswap-<bot-name>-bot.sock`. To use another directory, set

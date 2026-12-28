@@ -31,6 +31,7 @@ export function createBotOptionsFromEnvironment(): TradingBotOptions {
     },
     assetId: CFG.ASSET_ID,
     controlSocketPath: process.env.CONTROL_SOCKET_PATH || defaultControlSocketPath(),
+    flattenPausePath: process.env.FLATTEN_PAUSE_PATH || undefined,
     chainId: CFG.CHAIN_ID,
     contracts: {
       exchange: CFG.EXCHANGE_ADDRESS,
