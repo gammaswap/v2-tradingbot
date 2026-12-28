@@ -459,17 +459,19 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
     CFG.LADDER_PRICE_MODEL === LADDER_PRICE_MODEL.GROWTH_SPACE
       ? LADDER_PRICE_MODEL.GROWTH_SPACE
       : LADDER_PRICE_MODEL.EQUIDISTANT;
-  const fairValue = STATE.fairValue;
-  const nearSpacing =
-    model === LADDER_PRICE_MODEL.GROWTH_SPACE &&
-    CFG.QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS > 0 &&
-    fairValue &&
-    hasFreshFairValue()
-      ? calculateExpiryWidenedSpacing(
-          calculateRemainingEpochSeconds(asset, timestampMs).remainingSeconds,
-          fairValue.probability,
-        )
-      : CFG.LEVEL_SPACING_NEAR;
+  let nearSpacing = CFG.LEVEL_SPACING_NEAR;
+  if (model === LADDER_PRICE_MODEL.GROWTH_SPACE) {
+    const overrideTicks = STATE.ladderNearTicksOverride;
+    const fairValue = STATE.fairValue;
+    if (overrideTicks !== null) {
+      nearSpacing = overrideTicks * PROTOCOL_TICK_SIZE;
+    } else if (CFG.QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS > 0 && fairValue && hasFreshFairValue()) {
+      nearSpacing = calculateExpiryWidenedSpacing(
+        calculateRemainingEpochSeconds(asset, timestampMs).remainingSeconds,
+        fairValue.probability,
+      );
+    }
+  }
   const calculatedTargets = buildTargetLadderPrices(
     book,
     refPrice,

@@ -61,6 +61,7 @@ export type SharpMovePause = {
 
 export type RuntimeState = {
   makerQuoteReference: { epoch: bigint; price: number } | null;
+  ladderNearTicksOverride: number | null;
   staleQuoteCheck: { epoch: bigint; nextCheckAt: number } | null;
   sharpMovePause: SharpMovePause | null;
   settlingEpochs: Map<bigint, SettlingEpoch>;
@@ -174,6 +175,7 @@ export function createInitialState(config = CFG): RuntimeState {
     lastMid: config.AGGRESSION_CENTER_PRICE,
     quoteModel: null,
     makerQuoteReference: null,
+    ladderNearTicksOverride: null,
     staleQuoteCheck: null,
     sharpMovePause: null,
     fairValue: null,
