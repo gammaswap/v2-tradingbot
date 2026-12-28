@@ -937,6 +937,38 @@ describe("active quote batches", () => {
     apiCancelReplaceOrder.mockResolvedValue(replaced);
   });
 
+  it.each([
+    { model: 1, bid: 480_500, age: 0, prices: [479_000, 522_000] },
+    { model: 2, bid: 480_500, age: 0, prices: [479_000, 522_000] },
+    { model: 2, bid: null, age: 0, prices: [522_000] },
+    { model: 2, bid: 480_500, age: 100, prices: [] },
+  ])(
+    "applies the external bounds before sizing quotes for model $model with bid $bid and age $age",
+    async ({ model, bid, age, prices }) => {
+      Object.assign(botContext.config, {
+        LADDER_PRICE_MODEL: model,
+        LOGIT_HALF_SPREAD: 0.05,
+        LEVEL_SPACING_NEAR: 2_000,
+      });
+      botContext.externalQuoteFilter = {
+        feed: { start: vi.fn() },
+        bufferTicks: 1,
+        staleAfterMs: 100,
+      };
+      botContext.state.externalTopOfBook = {
+        bestBid: bid,
+        bestAsk: 520_500,
+        verifiedAtMs: Date.now() - age,
+      };
+
+      await runBatch();
+
+      expect(apiSendOrder.mock.calls.map(([, order]) => order.price).sort((a, b) => a - b)).toEqual(
+        prices,
+      );
+    },
+  );
+
   it("reschedules expiry widening and replaces a resting quote one tick farther out", async () => {
     Object.assign(botContext.config, {
       LADDER_PRICE_MODEL: 2,

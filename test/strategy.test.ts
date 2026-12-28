@@ -9,6 +9,7 @@ import {
   buildEquidistantLadderPrices,
   buildGrowthSpaceLadderPrices,
   buildTargetLadderPrices,
+  constrainMakerLadder,
   LADDER_PRICE_MODEL,
   capOrderSizeByMargin,
   calculateBidAndAsk,
@@ -59,6 +60,19 @@ afterEach(() => {
 });
 
 describe("target quote ladder prices", () => {
+  it("preserves compliant levels and drops adjusted prices outside the hard bounds", () => {
+    const bot = createBotContext({ HARD_MIN_PRICE: 400_000, HARD_MAX_PRICE: 610_000 });
+    const book = { assetId: 1n, epoch: 1n, seqId: 1n, ts: 1n, bids: [], asks: [] };
+    const targets = { bids: [490_000, 480_000, 440_000], asks: [510_000, 530_000] };
+
+    runWithBotContext(bot, () => {
+      expect(constrainMakerLadder(targets, book, undefined)).toEqual(targets);
+      expect(constrainMakerLadder(targets, book, { maxBid: 470_000, minAsk: 611_000 })).toEqual({
+        bids: [470_000, 440_000],
+        asks: [],
+      });
+    });
+  });
   it("widens the innermost growth-space spacing toward the cap near expiry and 50%", () => {
     const bot = createBotContext({
       LEVEL_SPACING_NEAR: 25_000,

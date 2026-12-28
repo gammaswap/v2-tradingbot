@@ -15,6 +15,7 @@ import {
   PROTOCOL_LOT_SIZE,
 } from "../utils/protocolPrice.js";
 import { Logger } from "../utils/logger.js";
+import type { ExternalQuoteBounds } from "./externalQuoteBounds.js";
 
 const logger = new Logger("strategy");
 
@@ -405,6 +406,29 @@ export function calculateExpiryWidenedSpacing(
   return baseSpacing + (maxSpacing - baseSpacing) * weight;
 }
 
+function isValidMakerPrice(price: number, side: Side, oppositeBest: number | null): boolean {
+  return (
+    price >= CFG.HARD_MIN_PRICE &&
+    price <= CFG.HARD_MAX_PRICE &&
+    price >= PROTOCOL_MIN_PRICE &&
+    price <= PROTOCOL_MAX_PRICE &&
+    (oppositeBest === null || (side === "buy" ? price < oppositeBest : price > oppositeBest))
+  );
+}
+
+function constrainMakerPrices(
+  prices: readonly number[],
+  side: Side,
+  bound: number | null,
+  oppositeBest: number | null,
+): number[] {
+  if (bound === null) return [];
+  const adjusted = prices.map((price) =>
+    side === "buy" ? Math.min(price, bound) : Math.max(price, bound),
+  );
+  return [...new Set(adjusted)].filter((price) => isValidMakerPrice(price, side, oppositeBest));
+}
+
 export function buildGrowthSpaceLadderPrices(
   mid: number,
   book: BookSnapshot | null = null,
@@ -424,23 +448,11 @@ export function buildGrowthSpaceLadderPrices(
     const bidP = roundToTick(mid - spacing, "buy");
     const askP = roundToTick(mid + spacing, "sell");
 
-    if (
-      bidP >= CFG.HARD_MIN_PRICE &&
-      bidP <= CFG.HARD_MAX_PRICE &&
-      bidP >= PROTOCOL_MIN_PRICE &&
-      bidP <= PROTOCOL_MAX_PRICE &&
-      (bestAsk == null || bidP < bestAsk)
-    ) {
+    if (isValidMakerPrice(bidP, "buy", bestAsk)) {
       bidPrices.add(bidP);
     }
 
-    if (
-      askP >= CFG.HARD_MIN_PRICE &&
-      askP <= CFG.HARD_MAX_PRICE &&
-      askP >= PROTOCOL_MIN_PRICE &&
-      askP <= PROTOCOL_MAX_PRICE &&
-      (bestBid == null || askP > bestBid)
-    ) {
+    if (isValidMakerPrice(askP, "sell", bestBid)) {
       askPrices.add(askP);
     }
 
@@ -492,22 +504,10 @@ export function buildEquidistantLadderPrices(
     const bidPrice = roundToTick(bidStart + (bidEnd - bidStart) * fraction, "buy");
     const askPrice = roundToTick(askStart + (askEnd - askStart) * fraction, "sell");
 
-    if (
-      bidPrice >= CFG.HARD_MIN_PRICE &&
-      bidPrice <= CFG.HARD_MAX_PRICE &&
-      bidPrice >= PROTOCOL_MIN_PRICE &&
-      bidPrice <= PROTOCOL_MAX_PRICE &&
-      (bestAsk == null || bidPrice < bestAsk)
-    ) {
+    if (isValidMakerPrice(bidPrice, "buy", bestAsk)) {
       bidPrices.add(bidPrice);
     }
-    if (
-      askPrice >= CFG.HARD_MIN_PRICE &&
-      askPrice <= CFG.HARD_MAX_PRICE &&
-      askPrice >= PROTOCOL_MIN_PRICE &&
-      askPrice <= PROTOCOL_MAX_PRICE &&
-      (bestBid == null || askPrice > bestBid)
-    ) {
+    if (isValidMakerPrice(askPrice, "sell", bestBid)) {
       askPrices.add(askPrice);
     }
   }
@@ -549,6 +549,18 @@ export function buildTargetLadderPrices(
   }
 
   throw new Error(`unsupported ladder price model: ${String(model)}`);
+}
+
+export function constrainMakerLadder(
+  targets: { bids: number[]; asks: number[] },
+  book: BookSnapshot,
+  bounds: ExternalQuoteBounds | undefined,
+): { bids: number[]; asks: number[] } {
+  if (!bounds) return targets;
+  return {
+    bids: constrainMakerPrices(targets.bids, "buy", bounds.maxBid, book.asks[0]?.price ?? null),
+    asks: constrainMakerPrices(targets.asks, "sell", bounds.minAsk, book.bids[0]?.price ?? null),
+  };
 }
 
 /**

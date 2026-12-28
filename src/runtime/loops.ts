@@ -5,7 +5,8 @@ import {
   confirmedReservations,
   projectedBalance,
 } from "./accountBalance.js";
-import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE } from "./context.js";
+import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE, getBotContext } from "./context.js";
+import { getExternalQuoteBounds } from "./externalQuoteBounds.js";
 import {
   apiCancelOrder,
   apiCancelReplaceOrder,
@@ -37,6 +38,7 @@ import {
   shouldPauseForFairValue,
   shouldPauseForAggression,
   buildTargetLadderPrices,
+  constrainMakerLadder,
   LADDER_PRICE_MODEL,
   distributeTotalSizeAcrossLadder,
   chooseAggressionSide,
@@ -479,7 +481,7 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
       );
     }
   }
-  const calculatedTargets = buildTargetLadderPrices(
+  const targets = buildTargetLadderPrices(
     book,
     refPrice,
     calculatedBidAsk.bid,
@@ -488,6 +490,12 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
     ownOrderIds,
     nearSpacing,
   );
+  const bounds = getExternalQuoteBounds(
+    getBotContext().externalQuoteFilter,
+    STATE.externalTopOfBook,
+    timestampMs,
+  );
+  const calculatedTargets = constrainMakerLadder(targets, book, bounds);
 
   return {
     bookMid,
