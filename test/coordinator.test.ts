@@ -525,6 +525,16 @@ describe("coordinator step", () => {
     expect(runAggression).not.toHaveBeenCalled();
   });
 
+  it("wakes quote maintenance when ladder spacing changes", async () => {
+    const ctx = context();
+    ctx.nextQuote = Date.now() + 60_000;
+    const step = runCoordinatorStep(ctx);
+    ctx.queue.publish({ type: "quote-settings-changed" });
+    await step;
+
+    expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+  });
+
   it("wakes for reconciliation between quotes and schedules the next refresh from completion", async () => {
     const ctx = context();
     ctx.nextQuote = Date.now() + 60_000;

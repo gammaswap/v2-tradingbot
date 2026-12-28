@@ -973,6 +973,50 @@ describe("active quote batches", () => {
     expect(prices.sort((a, b) => a - b)).toEqual([350_000, 400_000, 600_000, 650_000]);
   });
 
+  it.each([
+    { override: 10, baseSpacing: 12_000 },
+    { override: null, baseSpacing: 10_000 },
+  ])(
+    "reprices one tick inward after setting model-2 spacing to $override",
+    async ({ override, baseSpacing }) => {
+      Object.assign(botContext.config, {
+        LADDER_PRICE_MODEL: 2,
+        LEVELS_PER_SIDE: 1,
+        LEVEL_SPACING_NEAR: baseSpacing,
+        QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: 0,
+        QUOTE_REPRICE_TICKS: 10,
+        QUOTE_RESIZE_UNITS: 1_000,
+      });
+      botContext.state.ladderNearTicksOverride = override;
+      botContext.state.ladderSpacingRevision = 1;
+      addPendingBuy("resting", 489_000);
+
+      await runBatch();
+
+      expect(apiCancelReplaceOrder.mock.calls[0]?.[1]).toMatchObject({ price: 490_000 });
+      expect(botContext.state.reconciledLadderSpacingRevision).toBe(0);
+    },
+  );
+
+  it("discards an old quote replacement when spacing changes before submission", async () => {
+    botContext.config.LADDER_PRICE_MODEL = 2;
+    botContext.state.ladderNearTicksOverride = 100;
+    addPendingBuy("resting", 490_000);
+    const submitReplacement = vi.fn();
+    apiCancelReplaceOrder.mockImplementationOnce(async (_wallet, _order, prepare) => {
+      botContext.state.ladderNearTicksOverride = 120;
+      botContext.state.ladderSpacingRevision += 1;
+      prepare("replacement-hash", "request-hash");
+      submitReplacement();
+      return replaced;
+    });
+
+    expect(await runBatch()).toBe("reprice");
+    expect(apiCancelReplaceOrder).toHaveBeenCalledOnce();
+    expect(submitReplacement).not.toHaveBeenCalled();
+    expect(apiSendOrder).not.toHaveBeenCalled();
+  });
+
   describe("placements alongside pending cancellations", () => {
     function setup(balance = 1_000_000_000n, price = 300_000) {
       const state = botContext.state;

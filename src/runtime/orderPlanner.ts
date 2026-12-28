@@ -32,6 +32,7 @@ export function planOrders(
   side: Side,
   initialCollateral = availableCollateral(),
   repriceOutward = false,
+  repriceTicks?: number,
 ): OrderPlan {
   const isBuy = side === "buy";
   const minLength = Math.min(oldOrders.length, newPrices.length);
@@ -58,7 +59,7 @@ export function planOrders(
     }
 
     if (marginChange <= 0) {
-      if (shouldCancelReplace(oldOrder, price, size, repriceOutward)) {
+      if (shouldCancelReplace(oldOrder, price, size, repriceOutward, repriceTicks)) {
         cancelReplaces.push({
           price,
           size,
@@ -89,7 +90,7 @@ export function planOrders(
     }
 
     if (permitted) {
-      if (shouldCancelReplace(oldOrder, price, replacementSize, repriceOutward)) {
+      if (shouldCancelReplace(oldOrder, price, replacementSize, repriceOutward, repriceTicks)) {
         cancelReplaces.push({
           price,
           size: replacementSize,

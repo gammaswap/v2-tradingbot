@@ -668,6 +668,9 @@ export async function runQuoteMaintenance(
     return "paused";
   const batchEpoch = STATE.epoch;
   const batchInventory = STATE.invBase;
+  const batchLadderSpacingRevision = STATE.ladderSpacingRevision;
+  const spacingChangePending = batchLadderSpacingRevision !== STATE.reconciledLadderSpacingRevision;
+  const repriceTicks = spacingChangePending ? 1 : undefined;
   const {
     bookMid,
     refPrice,
@@ -735,13 +738,30 @@ export async function runQuoteMaintenance(
     cancelReplaces: buyCancelReplaces,
     cancels: buyCancels,
     newOrders: buyNewOrders,
-  } = planOrders(pendingBids, targetBidPrices, bidSizes, "buy", undefined, repriceOutward);
+  } = planOrders(
+    pendingBids,
+    targetBidPrices,
+    bidSizes,
+    "buy",
+    undefined,
+    repriceOutward,
+    repriceTicks,
+  );
   const {
     cancelReplaces: sellCancelReplaces,
     cancels: sellCancels,
     newOrders: sellNewOrders,
-  } = planOrders(pendingSells, targetAskPrices, askSizes, "sell", undefined, repriceOutward);
+  } = planOrders(
+    pendingSells,
+    targetAskPrices,
+    askSizes,
+    "sell",
+    undefined,
+    repriceOutward,
+    repriceTicks,
+  );
 
+  const ladderSpacingChanged = () => STATE.ladderSpacingRevision !== batchLadderSpacingRevision;
   const checkBatch = (): "current" | "reprice" | "paused" => {
     const currentBook = STATE.book;
     if (
@@ -755,7 +775,7 @@ export async function runQuoteMaintenance(
       return "paused";
     }
 
-    if (STATE.invBase !== batchInventory) return "reprice";
+    if (ladderSpacingChanged() || STATE.invBase !== batchInventory) return "reprice";
     const latest = calculateMakerQuotePrices(currentBook);
     if (
       quotePricesMoved(
@@ -853,6 +873,7 @@ export async function runQuoteMaintenance(
           replacementNonce: intent.replacementNonce!,
         },
         (replacementHash, requestHash) => {
+          if (ladderSpacingChanged()) throw new LocalSubmissionSkipped("ladder spacing changed");
           prepareFundedOrder(intent, replacementHash, usingLocal);
           intent.requestHash = requestHash;
         },
@@ -979,6 +1000,7 @@ export async function runQuoteMaintenance(
           nonce: intent.nonce,
         },
         (orderHash) => {
+          if (ladderSpacingChanged()) throw new LocalSubmissionSkipped("ladder spacing changed");
           if (
             cancellationsBlocking &&
             (checkBatch() !== "current" ||
@@ -1012,6 +1034,18 @@ export async function runQuoteMaintenance(
 
   const afterPlacements = checkBatch();
   if (afterPlacements !== "current") return afterPlacements;
+
+  // Keep the one-tick threshold while older orders may still be resting or in flight.
+  if (
+    spacingChangePending &&
+    cancelReplaces.length === 0 &&
+    cancels.length === 0 &&
+    !ORDER_INTENTS.getOutstanding().some(
+      (intent) => intent.epoch === batchEpoch && intent.kind !== "cancel",
+    )
+  ) {
+    STATE.reconciledLadderSpacingRevision = batchLadderSpacingRevision;
+  }
 
   logger.info(
     "=============runQuoteMaintenance:end",

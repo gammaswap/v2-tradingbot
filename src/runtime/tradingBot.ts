@@ -27,6 +27,7 @@ import {
   type BotContext,
 } from "./context.js";
 import { startControlServer, type ControlServer } from "./controlServer.js";
+import { LADDER_PRICE_MODEL } from "./strategy.js";
 
 const logger = new Logger("tradingBot");
 
@@ -425,6 +426,7 @@ export class TradingBot {
       this.controlServer = await startControlServer({
         socketPath: this.controlSocketPath,
         getStatus: () => this.getStatus(),
+        setLadderNearTicks: (nearTicks) => this.setLadderNearTicks(nearTicks, queue),
       });
     }
     this.running = true;
@@ -512,6 +514,21 @@ export class TradingBot {
       oracleConnected: state.oracle.connected,
       bookConnected: state.bookUpdatedAtMs > 0,
     };
+  }
+
+  private setLadderNearTicks(nearTicks: number | null, queue: RuntimeEventQueue): void {
+    const { config, state } = this.context;
+    if (!this.running || this.abortController.signal.aborted) {
+      throw new Error("the bot is not running");
+    }
+    if (config.IS_TAKER || config.LADDER_PRICE_MODEL !== LADDER_PRICE_MODEL.GROWTH_SPACE) {
+      throw new Error("ladder override requires a maker bot using LADDER_PRICE_MODEL=2");
+    }
+    if (state.ladderNearTicksOverride === nearTicks) return;
+
+    state.ladderNearTicksOverride = nearTicks;
+    state.ladderSpacingRevision += 1;
+    queue.publish({ type: "quote-settings-changed" });
   }
 
   private async stopFeeds(): Promise<void> {

@@ -1,14 +1,27 @@
 import { createServer, type Server, type Socket } from "node:net";
 import { chmodSync, existsSync, unlinkSync } from "node:fs";
 import { Logger } from "../utils/logger.js";
+import {
+  PROTOCOL_MAX_PRICE,
+  PROTOCOL_MIN_PRICE,
+  PROTOCOL_TICK_SIZE,
+} from "../utils/protocolPrice.js";
 
 const logger = new Logger("controlServer");
 
-export type ControlCommand = "status" | "fair-value" | "health" | "quote";
+const MAX_NEAR_TICKS = Math.floor(
+  (PROTOCOL_MAX_PRICE - PROTOCOL_MIN_PRICE) / (2 * PROTOCOL_TICK_SIZE),
+);
 
-export type ControlServerOptions = {
-  socketPath: string;
+type ControlRequest = { command?: string; nearTicks?: unknown };
+
+type ControlHandlers = {
   getStatus: () => Record<string, unknown>;
+  setLadderNearTicks: (nearTicks: number | null) => void;
+};
+
+export type ControlServerOptions = ControlHandlers & {
+  socketPath: string;
 };
 
 export type ControlServer = {
@@ -24,9 +37,28 @@ function serialize(value: unknown): string {
 }
 
 function responseFor(
-  command: string,
-  getStatus: () => Record<string, unknown>,
+  request: ControlRequest,
+  { getStatus, setLadderNearTicks }: ControlHandlers,
 ): Record<string, unknown> {
+  const command = request.command ?? "status";
+  if (command === "ladder-set") {
+    const { nearTicks } = request;
+    if (
+      typeof nearTicks !== "number" ||
+      !Number.isInteger(nearTicks) ||
+      nearTicks < 1 ||
+      nearTicks > MAX_NEAR_TICKS
+    ) {
+      throw new Error(`nearTicks must be an integer between 1 and ${MAX_NEAR_TICKS}`);
+    }
+    setLadderNearTicks(nearTicks);
+    return { ladderNearTicksOverride: nearTicks };
+  }
+  if (command === "ladder-reset") {
+    setLadderNearTicks(null);
+    return { ladderNearTicksOverride: null };
+  }
+
   const status = getStatus();
   if (command === "status" || command === "health") return status;
   if (command === "fair-value") {
@@ -43,17 +75,17 @@ function responseFor(
 }
 
 export function handleControlRequest(
-  command: string,
-  getStatus: () => Record<string, unknown>,
+  request: ControlRequest,
+  handlers: ControlHandlers,
 ): { ok: true; data: Record<string, unknown> } | { ok: false; error: string } {
   try {
-    return { ok: true, data: responseFor(command, getStatus) };
+    return { ok: true, data: responseFor(request, handlers) };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-function handleSocket(socket: Socket, getStatus: () => Record<string, unknown>): void {
+function handleSocket(socket: Socket, handlers: ControlHandlers): void {
   let buffer = "";
   socket.setEncoding("utf8");
 
@@ -67,10 +99,8 @@ function handleSocket(socket: Socket, getStatus: () => Record<string, unknown>):
       if (!line) continue;
 
       try {
-        const request = JSON.parse(line) as { command?: string };
-        socket.write(
-          `${serialize(handleControlRequest(request.command ?? "status", getStatus))}\n`,
-        );
+        const request = JSON.parse(line) as ControlRequest;
+        socket.write(`${serialize(handleControlRequest(request, handlers))}\n`);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         socket.write(`${serialize({ ok: false, error: message })}\n`);
@@ -82,7 +112,7 @@ function handleSocket(socket: Socket, getStatus: () => Record<string, unknown>):
 export async function startControlServer(options: ControlServerOptions): Promise<ControlServer> {
   if (existsSync(options.socketPath)) unlinkSync(options.socketPath);
 
-  const server: Server = createServer((socket) => handleSocket(socket, options.getStatus));
+  const server: Server = createServer((socket) => handleSocket(socket, options));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(options.socketPath, () => {

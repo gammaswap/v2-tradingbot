@@ -120,8 +120,8 @@ connections per bot; websocket multiplexing can be added separately later.
 
 ## Query a repository-run bot
 
-The executable started by `main.ts` exposes a read-only local control socket for
-its live status. With PM2, the socket name is derived from `BOT_NAME`, so these
+The executable started by `main.ts` exposes a local control socket. With PM2,
+the socket name is derived from `BOT_NAME`, so these
 commands query the corresponding bot:
 
 ```bash
@@ -174,11 +174,17 @@ example:
 { "command": "status" }
 ```
 
-The socket is created with `0600` permissions. Normally, only the bot's
-operating-system user and root can connect, but any process running as that
-same user can query it. There is currently no application-level authentication.
-The supported commands are read-only: `status`, `health`, `fair-value`, and
-`quote`. They do not submit, cancel, or modify orders.
+The socket is created with `0600` permissions. Any process running as the
+bot's operating-system user, as well as root, can use it. The socket relies
+on filesystem permissions for access control.
+
+For maker bots using `LADDER_PRICE_MODEL=2`, local socket clients can send
+`{"command":"ladder-set","nearTicks":10}` to set the distance from the quote
+midpoint to the closest level on each side. `nearTicks` accepts whole numbers
+from 1 to 499. The override replaces expiry-based spacing until the process
+restarts or a client sends `{"command":"ladder-reset"}`. A successful reply
+reports `ladderNearTicksOverride` as a number or `null`. The bot then reprices
+through its normal quote maintenance flow, subject to price and trading guards.
 
 This control-socket and standalone-runner setup is currently supported on
 Linux, macOS, and other POSIX-style systems. The default `/tmp` path, shell

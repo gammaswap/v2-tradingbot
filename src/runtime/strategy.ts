@@ -103,11 +103,12 @@ export function quotePriceMoved(
   newPrice: number,
   side: Side,
   repriceOutward: boolean,
+  repriceTicks = CFG.QUOTE_REPRICE_TICKS,
 ): boolean {
   const change = newPrice - previousPrice;
   const outwardChange = side === "buy" ? -change : change;
   return (
-    Math.abs(change) >= CFG.QUOTE_REPRICE_TICKS * PROTOCOL_TICK_SIZE ||
+    Math.abs(change) >= repriceTicks * PROTOCOL_TICK_SIZE ||
     (repriceOutward && outwardChange >= PROTOCOL_TICK_SIZE)
   );
 }
@@ -117,11 +118,12 @@ export function shouldCancelReplace(
   newPrice: number,
   newSize: number,
   repriceOutward = false,
+  repriceTicks?: number,
 ): boolean {
   const sizeThreshold = CFG.QUOTE_RESIZE_UNITS * PROTOCOL_LOT_SIZE;
 
   return (
-    quotePriceMoved(order.price, newPrice, order.side, repriceOutward) ||
+    quotePriceMoved(order.price, newPrice, order.side, repriceOutward, repriceTicks) ||
     Math.abs(order.size - newSize) >= sizeThreshold
   );
 }

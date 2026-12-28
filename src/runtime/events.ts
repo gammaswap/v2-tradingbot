@@ -8,7 +8,8 @@ export type RuntimeEvent =
   | { type: "market-resolved"; epoch: bigint }
   | { type: "book-price-changed"; assetId: bigint; epoch: bigint }
   | { type: "own-order-changed"; epoch: bigint; trade: boolean }
-  | { type: "oracle-state-changed" };
+  | { type: "oracle-state-changed" }
+  | { type: "quote-settings-changed" };
 
 export class RuntimeEventQueue {
   private readonly events: RuntimeEvent[] = [];

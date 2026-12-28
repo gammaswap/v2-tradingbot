@@ -47,6 +47,7 @@ function nextExpiryWidenQuoteAt(now: number): number {
   if (
     windowSeconds === 0 ||
     CFG.LADDER_PRICE_MODEL !== LADDER_PRICE_MODEL.GROWTH_SPACE ||
+    STATE.ladderNearTicksOverride !== null ||
     !STATE.asset
   ) {
     return Infinity;
@@ -496,6 +497,8 @@ function processEvents(
       settlementRefreshDue = true;
     } else if (event.type === "oracle-state-changed") {
       oracleChanged = true;
+    } else if (event.type === "quote-settings-changed") {
+      quoteUpdateDue = true;
     } else if (
       event.type === "book-price-changed" &&
       event.assetId === book.assetId &&
