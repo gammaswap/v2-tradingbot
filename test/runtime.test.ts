@@ -969,6 +969,88 @@ describe("active quote batches", () => {
     },
   );
 
+  function enableExternalBounds() {
+    Object.assign(botContext.config, {
+      LADDER_PRICE_MODEL: 2,
+      LEVELS_PER_SIDE: 1,
+      LEVEL_SPACING_NEAR: 2_000,
+      QUOTE_REPRICE_TICKS: 10,
+      QUOTE_RESIZE_UNITS: 1_000,
+    });
+    botContext.externalQuoteFilter = {
+      feed: { start: vi.fn() },
+      bufferTicks: 1,
+      staleAfterMs: 100,
+    };
+    botContext.state.externalTopOfBook = {
+      bestBid: 498_000,
+      bestAsk: 502_000,
+      verifiedAtMs: Date.now(),
+    };
+  }
+
+  it("replaces a resting bid one tick beyond the external cap despite the normal threshold", async () => {
+    enableExternalBounds();
+    addPendingBuy("violating", 498_000);
+
+    await runBatch();
+
+    expect(apiCancelReplaceOrder.mock.calls[0]?.[1]).toMatchObject({
+      orderHash: "violating",
+      price: 497_000,
+    });
+  });
+
+  it("cancels a violating bid when the replacement price is cooling down", async () => {
+    enableExternalBounds();
+    addPendingBuy("violating", 498_000);
+    botContext.quoteCooldowns.start(
+      { assetId: "123", epoch: 4n, quoteSlot: "buy:497000" },
+      "test cooldown",
+    );
+    apiCancelOrder.mockResolvedValue({ data: { status: "CANCELLED" } });
+
+    await runBatch();
+
+    expect(apiCancelReplaceOrder).not.toHaveBeenCalled();
+    expect(apiCancelOrder.mock.calls[0]?.[2]).toBe("violating");
+  });
+
+  it.each([false, true])(
+    "checks the latest external bounds before maker submission (replacement=%s)",
+    async (replacement) => {
+      enableExternalBounds();
+      if (replacement) addPendingBuy("violating", 498_000);
+      const sent = vi.fn();
+      const submit = replacement ? apiCancelReplaceOrder : apiSendOrder;
+      submit.mockImplementation(async (_wallet, _order, prepare) => {
+        botContext.state.externalTopOfBook = null;
+        prepare("not-sent");
+        sent();
+        return accepted;
+      });
+
+      expect(await runBatch()).toBe("reprice");
+      expect(submit).toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("cancels resting quotes when the external feed is unavailable and the maker loop is gated", async () => {
+    enableExternalBounds();
+    botContext.state.externalTopOfBook = null;
+    addPendingBuy("violating", 498_000);
+    apiCancelOrder.mockResolvedValue({ data: { status: "CANCELLED" } });
+    const context = flattenCoordinatorContext();
+    context.bookReady = false;
+    context.queue.publish({ type: "external-top-of-book-changed" });
+
+    await runWithBotContext(botContext, () => runCoordinatorStep(context));
+
+    expect(apiCancelOrder.mock.calls[0]?.[2]).toBe("violating");
+    expect(apiSendOrder).not.toHaveBeenCalled();
+  });
+
   it("reschedules expiry widening and replaces a resting quote one tick farther out", async () => {
     Object.assign(botContext.config, {
       LADDER_PRICE_MODEL: 2,

@@ -11,6 +11,7 @@ import {
 import {
   cancelQuotesForExpiredEpoch,
   cancelQuotesWhileStale,
+  cancelViolatingExternalQuotes,
   flattenReconciliationBlocker,
   reconcileOrderIntents,
   reconcileSettlingEpochs,
@@ -538,6 +539,9 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     canTradeCurrentAsset(STATE);
 
   if (!tradingEnabled) {
+    if (getBotContext().externalQuoteFilter && !context.signal?.aborted) {
+      await cancelViolatingExternalQuotes(wallet, context.privateStream);
+    }
     context.nextQuote = context.nextEpochCheck;
     context.nextAggression = context.nextEpochCheck;
     return;
@@ -554,6 +558,12 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     const result = await runQuoteMaintenance(wallet, context.privateStream);
     if (result === "paused" && shouldPauseForFairValue(STATE.book)) {
       await cancelQuotesWhileStale(wallet);
+    } else if (
+      result === "paused" &&
+      getBotContext().externalQuoteFilter &&
+      !context.signal?.aborted
+    ) {
+      await cancelViolatingExternalQuotes(wallet, context.privateStream);
     }
     context.nextQuote =
       result === "reprice"
