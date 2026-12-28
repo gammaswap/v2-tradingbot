@@ -13,3 +13,9 @@ export {
 } from "./runtime/tradingBot.js";
 export type { AggressionModel, Side } from "./config/config.js";
 export type { LogLevel } from "./utils/logger.js";
+export type {
+  ExternalQuoteFilter,
+  ExternalTopOfBook,
+  QuoteMarket,
+  TopOfBookFeed,
+} from "./topOfBook.js";

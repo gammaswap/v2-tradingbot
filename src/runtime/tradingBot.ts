@@ -1,4 +1,5 @@
 import { applyBalanceSnapshot } from "./accountBalance.js";
+import type { ExternalQuoteFilter } from "../topOfBook.js";
 import { Wallet, ZeroAddress, isAddress } from "ethers";
 import {
   DEFAULT_CFG,
@@ -64,6 +65,7 @@ export type TradingBotOptions = {
   };
   assetId: string;
   controlSocketPath?: string;
+  externalQuoteFilter?: ExternalQuoteFilter;
   /** Path to the persistent flatten pause marker. Defaults to the user's state directory. */
   flattenPausePath?: string;
   chainId: number;
@@ -187,6 +189,19 @@ export type TradingBotStatus = {
  */
 export function validateTradingBotOptions(options: TradingBotOptions): string[] {
   const errors: string[] = [];
+
+  const filter = options.externalQuoteFilter;
+  if (filter !== undefined) {
+    if (typeof filter?.feed?.start !== "function") {
+      errors.push("externalQuoteFilter.feed must provide a start method");
+    }
+    if (!Number.isSafeInteger(filter?.bufferTicks) || filter.bufferTicks < 0) {
+      errors.push("externalQuoteFilter.bufferTicks must be a non-negative safe integer");
+    }
+    if (!Number.isSafeInteger(filter?.staleAfterMs) || filter.staleAfterMs < 1) {
+      errors.push("externalQuoteFilter.staleAfterMs must be a positive safe integer");
+    }
+  }
 
   if (options.flattenPausePath !== undefined && !options.flattenPausePath.trim()) {
     errors.push("flattenPausePath must be a non-empty path");
@@ -391,6 +406,7 @@ export class TradingBot {
           )
         : undefined);
     this.context = createBotContext(getOptionOverrides(options));
+    this.context.externalQuoteFilter = options.externalQuoteFilter;
     this.context.state.account = this.wallet.address;
 
     const errors = [

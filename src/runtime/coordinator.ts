@@ -4,6 +4,7 @@ import {
   RUNTIME_CFG as CFG,
   RUNTIME_STATE as STATE,
   RUNTIME_ORDER_INTENTS as INTENTS,
+  getBotContext,
   runWithBotContext,
   type BotContext,
 } from "./context.js";
@@ -22,6 +23,7 @@ import {
   runQuoteMaintenance,
 } from "./loops.js";
 import { RuntimeEventQueue, type RuntimeEvent } from "./events.js";
+import { ExternalTopOfBookSubscription } from "./externalTopOfBook.js";
 import {
   newerEpochObserved,
   recoverPrivateStream,
@@ -78,6 +80,7 @@ export type CoordinatorStepContext = {
   bookReady: boolean;
   assetReady: boolean;
   signal?: AbortSignal;
+  externalTopOfBook?: ExternalTopOfBookSubscription;
 };
 
 export async function runRuntimeCoordinator(
@@ -103,6 +106,7 @@ async function runCoordinatorLoop(
 ): Promise<void> {
   const controller = new AbortController();
   const tradingQueue = new RuntimeEventQueue();
+  const { externalQuoteFilter, state } = getBotContext();
   const context: CoordinatorStepContext = {
     wallet,
     queue: tradingQueue,
@@ -118,10 +122,15 @@ async function runCoordinatorLoop(
     bookReady: false,
     assetReady: true,
     signal: controller.signal,
+    externalTopOfBook:
+      externalQuoteFilter && !CFG.IS_TAKER
+        ? new ExternalTopOfBookSubscription(externalQuoteFilter, state, tradingQueue)
+        : undefined,
   };
 
   const stop = () => {
     controller.abort();
+    context.externalTopOfBook?.close();
     context.bookReady = false;
     STATE.book = null;
     queue.wake();
@@ -141,6 +150,7 @@ async function runCoordinatorLoop(
 
   try {
     if (controller.signal.aborted) return;
+    context.externalTopOfBook?.syncMarket();
 
     const ready = await resyncBook(context.localBook, controller.signal);
     if (controller.signal.aborted) {
@@ -321,10 +331,12 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     nextRefresh,
     verificationDeadline(context),
     recoveryDeadline(context),
+    context.externalTopOfBook?.nextExpiryAt() ?? Infinity,
   );
   await queue.wait(Math.max(0, nextAction - nowMs()));
 
   if (context.signal?.aborted) return;
+  context.externalTopOfBook?.expire();
 
   const events = queue.drain();
   if (STATE.flatten === null && events.some((event) => event.type === "flatten-changed")) {
@@ -378,6 +390,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
           closeOrderBook(localBook);
         }
         if (epochStatus.changed || STATE.epoch !== epochBefore || newlyResolved) {
+          context.externalTopOfBook?.syncMarket();
           context.privateStream.seqId = null;
           if (localBook.epoch !== STATE.epoch) context.privateStream.requiredSnapshotSeq = 0n;
           context.privateStream.buffered = context.privateStream.buffered.filter(
@@ -396,6 +409,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     }
     context.nextEpochCheck = nowMs() + EPOCH_CHECK_MS;
   }
+  context.externalTopOfBook?.syncMarket();
 
   const wasRecovering = unknownOrderIntents().length > 0;
   const recoveryDue = nowMs() >= recoveryDeadline(context);
@@ -591,7 +605,11 @@ function processEvents(
       settlementRefreshDue = true;
     } else if (event.type === "oracle-state-changed") {
       oracleChanged = true;
-    } else if (event.type === "quote-settings-changed" || event.type === "flatten-changed") {
+    } else if (
+      event.type === "quote-settings-changed" ||
+      event.type === "flatten-changed" ||
+      event.type === "external-top-of-book-changed"
+    ) {
       quoteUpdateDue = true;
     } else if (
       event.type === "book-price-changed" &&

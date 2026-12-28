@@ -1,4 +1,5 @@
 import type { BalanceTracking } from "./accountBalance.js";
+import type { ExternalTopOfBook } from "../topOfBook.js";
 import { CFG, type Side } from "../config/config.js";
 import { decodeAssetId, getSymbolIdFromAssetId } from "../utils/assetIdUtils.js";
 import type { Asset, BookSnapshot, PendingOrder, OrderKey } from "../utils/types.js";
@@ -82,6 +83,7 @@ export type RestoredFlattenPause = {
 };
 
 export type RuntimeState = {
+  externalTopOfBook: ExternalTopOfBook | null;
   flatten: FlattenState | RestoredFlattenPause | null;
   makerQuoteReference: { epoch: bigint; price: number } | null;
   ladderNearTicksOverride: number | null;
@@ -178,6 +180,7 @@ export function retainUnresolvedEpoch(state: RuntimeState, streamSeq: bigint | n
 export function createInitialState(config = CFG): RuntimeState {
   return {
     ...emptyOrderState(),
+    externalTopOfBook: null,
     flatten: null,
     settlingEpochs: new Map(),
     asset: null,
