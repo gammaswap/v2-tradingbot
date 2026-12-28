@@ -4,8 +4,12 @@ import { Logger } from "../utils/logger.js";
 import {
   PROTOCOL_MAX_PRICE,
   PROTOCOL_MIN_PRICE,
+  PROTOCOL_LOT_SIZE,
   PROTOCOL_TICK_SIZE,
+  assertProtocolPrice,
+  assertProtocolSize,
 } from "../utils/protocolPrice.js";
+import type { FlattenOptions } from "./state.js";
 
 const logger = new Logger("controlServer");
 
@@ -13,11 +17,22 @@ const MAX_NEAR_TICKS = Math.floor(
   (PROTOCOL_MAX_PRICE - PROTOCOL_MIN_PRICE) / (2 * PROTOCOL_TICK_SIZE),
 );
 
-type ControlRequest = { command?: string; nearTicks?: unknown };
+type ControlRequest = {
+  command?: string;
+  nearTicks?: unknown;
+  sellFloorTicks?: unknown;
+  buyCeilingTicks?: unknown;
+  maxLots?: unknown;
+};
 
 type ControlHandlers = {
   getStatus: () => Record<string, unknown>;
   setLadderNearTicks: (nearTicks: number | null) => void;
+  flatten?: {
+    start: (options: FlattenOptions) => void;
+    status: () => Record<string, unknown>;
+    resume: () => void;
+  };
 };
 
 export type ControlServerOptions = ControlHandlers & {
@@ -36,9 +51,28 @@ function serialize(value: unknown): string {
   );
 }
 
+function parseFlattenOptions(request: ControlRequest): FlattenOptions {
+  const { sellFloorTicks, buyCeilingTicks, maxLots } = request;
+  if ((sellFloorTicks === undefined) === (buyCeilingTicks === undefined)) {
+    throw new Error("specify exactly one of sellFloorTicks or buyCeilingTicks");
+  }
+  const ticks = sellFloorTicks === undefined ? buyCeilingTicks : sellFloorTicks;
+  if (typeof ticks !== "number" || !Number.isSafeInteger(ticks) || ticks < 1) {
+    throw new Error("flatten price limit must be a positive whole number of ticks");
+  }
+  if (typeof maxLots !== "number" || !Number.isSafeInteger(maxLots) || maxLots < 1) {
+    throw new Error("maxLots must be a positive whole number");
+  }
+  const limitPrice = ticks * PROTOCOL_TICK_SIZE;
+  const maxSize = maxLots * PROTOCOL_LOT_SIZE;
+  assertProtocolPrice(limitPrice, "flatten price limit");
+  assertProtocolSize(maxSize, "flatten maximum size");
+  return { side: sellFloorTicks === undefined ? "buy" : "sell", limitPrice, maxSize };
+}
+
 function responseFor(
   request: ControlRequest,
-  { getStatus, setLadderNearTicks }: ControlHandlers,
+  { getStatus, setLadderNearTicks, flatten }: ControlHandlers,
 ): Record<string, unknown> {
   const command = request.command ?? "status";
   if (command === "ladder-set") {
@@ -57,6 +91,12 @@ function responseFor(
   if (command === "ladder-reset") {
     setLadderNearTicks(null);
     return { ladderNearTicksOverride: null };
+  }
+  if (command === "flatten-start" || command === "flatten-status" || command === "flatten-resume") {
+    if (!flatten) throw new Error("flatten controls are not available");
+    if (command === "flatten-start") flatten.start(parseFlattenOptions(request));
+    else if (command === "flatten-resume") flatten.resume();
+    return flatten.status();
   }
 
   const status = getStatus();

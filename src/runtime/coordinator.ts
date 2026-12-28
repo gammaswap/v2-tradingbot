@@ -327,6 +327,10 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   if (context.signal?.aborted) return;
 
   const events = queue.drain();
+  if (STATE.flatten === null && events.some((event) => event.type === "flatten-changed")) {
+    context.nextQuote = 0;
+    context.nextAggression = 0;
+  }
   const actions = processEvents(localBook, events);
   context.epochRefreshRequested ||= actions.epochRefreshRequested;
   if (actions.resolved) context.nextEpochCheck = 0;

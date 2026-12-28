@@ -12,7 +12,8 @@ describe("bot CLI", () => {
   const originalArgv = process.argv;
   const originalExitCode = process.exitCode;
   const setLadderNearTicks = vi.fn();
-  const handlers = { getStatus: () => ({ running: true }), setLadderNearTicks };
+  const flatten = { start: vi.fn(), status: vi.fn(), resume: vi.fn() };
+  const handlers = { getStatus: () => ({ running: true }), setLadderNearTicks, flatten };
 
   beforeEach(() => {
     vi.resetModules();
@@ -20,6 +21,9 @@ describe("bot CLI", () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
     setLadderNearTicks.mockReset();
+    flatten.start.mockReset();
+    flatten.status.mockReset().mockReturnValue({ phase: "draining" });
+    flatten.resume.mockReset();
     connect.mockReset().mockImplementation(() => {
       const socket = new EventEmitter();
       return Object.assign(socket, {
@@ -79,5 +83,54 @@ describe("bot CLI", () => {
 
     expect(setLadderNearTicks).not.toHaveBeenCalled();
     expect(console.log).toHaveBeenCalledWith(JSON.stringify({ running: true }, null, 2));
+  });
+
+  it.each([
+    { flag: "--sell-floor-ticks", side: "sell" },
+    { flag: "--buy-ceiling-ticks", side: "buy" },
+  ])("sends a flatten start request with $flag", async ({ flag, side }) => {
+    await runCli("flatten", "start", flag, "450", "--max-lots", "2");
+
+    expect(flatten.start).toHaveBeenCalledExactlyOnceWith({
+      side,
+      limitPrice: 450_000,
+      maxSize: 2_000_000,
+    });
+    expect(console.log).toHaveBeenCalledWith(JSON.stringify({ phase: "draining" }, null, 2));
+  });
+
+  it("rejects a flatten start with both price limits before connecting", async () => {
+    await runCli(
+      "flatten",
+      "start",
+      "--sell-floor-ticks",
+      "400",
+      "--buy-ceiling-ticks",
+      "600",
+      "--max-lots",
+      "2",
+    );
+
+    expect(connect).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("reads flatten status without changing the mode", async () => {
+    await runCli("flatten", "status");
+
+    expect(flatten.start).not.toHaveBeenCalled();
+    expect(flatten.resume).not.toHaveBeenCalled();
+    expect(console.log).toHaveBeenCalledWith(JSON.stringify({ phase: "draining" }, null, 2));
+  });
+
+  it("reports a refused resume and exits with an error", async () => {
+    flatten.resume.mockImplementationOnce(() => {
+      throw new Error("outstanding close order");
+    });
+    await runCli("flatten", "resume");
+
+    expect(flatten.resume).toHaveBeenCalledOnce();
+    expect(console.error).toHaveBeenCalledWith("outstanding close order");
+    expect(process.exitCode).toBe(1);
   });
 });

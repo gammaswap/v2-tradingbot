@@ -61,12 +61,15 @@ export type SharpMovePause = {
   nextVerificationAt: number;
 };
 
-export type FlattenState = {
-  epoch: bigint;
-  phase: "draining" | "closing" | "flat" | "blocked";
+export type FlattenOptions = {
   side: Side;
   limitPrice: number;
   maxSize: number;
+};
+
+export type FlattenState = FlattenOptions & {
+  epoch: bigint;
+  phase: "draining" | "closing" | "flat" | "blocked";
   nextAttemptAt: number;
   reason?: string;
 };
@@ -213,7 +216,7 @@ export function createInitialState(config = CFG): RuntimeState {
 export function startFlatten(
   state: RuntimeState,
   queue: RuntimeEventQueue,
-  options: Pick<FlattenState, "side" | "limitPrice" | "maxSize">,
+  options: FlattenOptions,
 ): void {
   if (state.flatten !== null) throw new Error("flatten mode is already active");
   assertProtocolPrice(options.limitPrice, "flatten price limit");

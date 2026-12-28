@@ -77,4 +77,35 @@ describe("bot control server", () => {
     });
     expect(handlers.setLadderNearTicks.mock.calls).toEqual([[10], [null]]);
   });
+
+  it("validates flatten limits before starting the bot's close path", () => {
+    const handlers = {
+      getStatus: () => ({}),
+      setLadderNearTicks: vi.fn(),
+      flatten: { start: vi.fn(), status: () => ({ phase: "draining" }), resume: vi.fn() },
+    };
+    const requests = [
+      { maxLots: 1 },
+      { buyCeilingTicks: 500, sellFloorTicks: 450, maxLots: 2 },
+      { buyCeilingTicks: 500.5, maxLots: 2 },
+      { sellFloorTicks: 1_000, maxLots: 2 },
+      { sellFloorTicks: 400, maxLots: "2" },
+      { sellFloorTicks: 400, maxLots: 0 },
+      { sellFloorTicks: 400, maxLots: 100_001 },
+    ];
+    for (const request of requests) {
+      expect(handleControlRequest({ command: "flatten-start", ...request }, handlers).ok).toBe(
+        false,
+      );
+    }
+    expect(handlers.flatten.start).not.toHaveBeenCalled();
+    expect(
+      handleControlRequest({ command: "flatten-start", sellFloorTicks: 450, maxLots: 2 }, handlers),
+    ).toEqual({ ok: true, data: { phase: "draining" } });
+    expect(handlers.flatten.start).toHaveBeenCalledExactlyOnceWith({
+      side: "sell",
+      limitPrice: 450_000,
+      maxSize: 2_000_000,
+    });
+  });
 });

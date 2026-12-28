@@ -9,8 +9,13 @@ import {
   type AggressionModel,
 } from "../config/config.js";
 import { apiGetAsset, apiGetBalance, apiGetPosition } from "../api/api.js";
-import { cancelAllOpenOrdersOnShutdown, cleanUpAllOrders, hasPendingOrders } from "./loops.js";
-import { initializePeriodLength } from "./state.js";
+import {
+  cancelAllOpenOrdersOnShutdown,
+  cleanUpAllOrders,
+  flattenReconciliationBlocker,
+  hasPendingOrders,
+} from "./loops.js";
+import { initializePeriodLength, startFlatten, type FlattenOptions } from "./state.js";
 import { applyPositionSnapshot } from "./inventory.js";
 import { RuntimeEventQueue } from "./events.js";
 import { SharpMoveProtection } from "./sharpMove.js";
@@ -18,6 +23,7 @@ import { startOracleFeed, type OracleFeed } from "./oracle.js";
 import { startOrderBookFeed, type OrderBookFeed } from "./orderbook.js";
 import { runRuntimeCoordinator } from "./coordinator.js";
 import { clamp, isBigIntString, sleep } from "../utils/utils.js";
+import { PROTOCOL_LOT_SIZE, PROTOCOL_TICK_SIZE } from "../utils/protocolPrice.js";
 import { Logger, type LogLevel } from "../utils/logger.js";
 import {
   createBotContext,
@@ -427,6 +433,11 @@ export class TradingBot {
         socketPath: this.controlSocketPath,
         getStatus: () => this.getStatus(),
         setLadderNearTicks: (nearTicks) => this.setLadderNearTicks(nearTicks, queue),
+        flatten: {
+          start: (options) => this.startFlatten(options, queue),
+          status: () => this.getFlattenStatus(),
+          resume: () => this.resumeFlatten(queue),
+        },
       });
     }
     this.running = true;
@@ -529,6 +540,60 @@ export class TradingBot {
     state.ladderNearTicksOverride = nearTicks;
     state.ladderSpacingRevision += 1;
     queue.publish({ type: "quote-settings-changed" });
+  }
+
+  private startFlatten(options: FlattenOptions, queue: RuntimeEventQueue): void {
+    if (!this.running || this.abortController.signal.aborted)
+      throw new Error("the bot is not running");
+    const { config, state } = this.context;
+    if (options.limitPrice < config.HARD_MIN_PRICE || options.limitPrice > config.HARD_MAX_PRICE) {
+      throw new Error("flatten price limit is outside the bot's configured price bounds");
+    }
+    startFlatten(state, queue, options);
+  }
+
+  private getFlattenStatus(): Record<string, unknown> {
+    const { state } = this.context;
+    const flatten = state.flatten;
+    const epoch = flatten?.epoch ?? state.epoch;
+    const position = epoch === state.epoch ? state : state.settlingEpochs.get(epoch)?.state;
+    return {
+      phase: flatten?.phase ?? "inactive",
+      epoch: epoch.toString(),
+      remainingInventory: position?.inventorySeq?.epoch === epoch ? position.invBase : null,
+      side: flatten?.side ?? null,
+      limitTicks: flatten ? flatten.limitPrice / PROTOCOL_TICK_SIZE : null,
+      maxLots: flatten ? flatten.maxSize / PROTOCOL_LOT_SIZE : null,
+      reason: flatten?.reason ?? null,
+    };
+  }
+
+  private resumeFlatten(queue: RuntimeEventQueue): void {
+    if (!this.running || this.abortController.signal.aborted)
+      throw new Error("the bot is not running");
+    const { state, orderIntents } = this.context;
+    if (!state.flatten) return;
+    if (state.flatten.phase === "draining" || orderIntents.getOutstanding().length > 0) {
+      throw new Error("cannot resume while flatten orders and position are reconciling");
+    }
+    const previous = state.settlingEpochs.get(state.flatten.epoch)?.state;
+    if (
+      previous &&
+      (previous.pending.size > 0 ||
+        Array.from(previous.ownOrders.orders.values()).some(
+          (order) =>
+            order.submissionPending || order.status === "submitted" || order.status === "open",
+        ))
+    ) {
+      throw new Error("cannot resume while orders from the flatten epoch are unsettled");
+    }
+    const blocker = runWithBotContext(this.context, () =>
+      flattenReconciliationBlocker(state.epoch),
+    );
+    if (blocker) throw new Error(`cannot resume: ${blocker}`);
+
+    state.flatten = null;
+    queue.publish({ type: "flatten-changed" });
   }
 
   private async stopFeeds(): Promise<void> {

@@ -1,7 +1,13 @@
 import { connect } from "node:net";
 import { parseArgs } from "node:util";
 
-type Request = { command: string; nearTicks?: number };
+type Request = {
+  command: string;
+  nearTicks?: number;
+  sellFloorTicks?: number;
+  buyCeilingTicks?: number;
+  maxLots?: number;
+};
 
 type Response = {
   ok: boolean;
@@ -12,7 +18,9 @@ type Response = {
 const usage = `Usage:
   pnpm bot <status|quote|fair-value|health> --bot <name>
   pnpm bot ladder set --near-ticks <integer> --bot <name>
-  pnpm bot ladder reset --bot <name>`;
+  pnpm bot ladder reset --bot <name>
+  pnpm bot flatten start (--sell-floor-ticks <integer> | --buy-ceiling-ticks <integer>) --max-lots <integer> --bot <name>
+  pnpm bot flatten <status|resume> --bot <name>`;
 
 function socketPath(botName: string): string {
   const normalized = botName.endsWith("-bot") ? botName : `${botName}-bot`;
@@ -21,20 +29,65 @@ function socketPath(botName: string): string {
     : `/tmp/gammaswap-${normalized}.sock`;
 }
 
+function readPositiveInteger(option: string, value: string | undefined): number {
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 1) {
+    throw new Error(`${option} must be a positive whole number`);
+  }
+  return number;
+}
+
 function readCommand(): { request: Request; bot: string } {
   const { positionals, values } = parseArgs({
-    options: { bot: { type: "string" }, "near-ticks": { type: "string" } },
+    options: {
+      bot: { type: "string" },
+      "near-ticks": { type: "string" },
+      "sell-floor-ticks": { type: "string" },
+      "buy-ceiling-ticks": { type: "string" },
+      "max-lots": { type: "string" },
+    },
     allowPositionals: true,
   });
-  const { bot, "near-ticks": ticks } = values;
+  const {
+    bot,
+    "near-ticks": ticks,
+    "sell-floor-ticks": sellFloor,
+    "buy-ceiling-ticks": buyCeiling,
+    "max-lots": lots,
+  } = values;
   const [command = "status", action, ...extra] = positionals;
   if (!bot) throw new Error("--bot is required");
 
-  if (command === "ladder" && action === "set" && extra.length === 0) {
-    const nearTicks = Number(ticks);
-    if (!Number.isSafeInteger(nearTicks) || nearTicks < 1) {
-      throw new Error("--near-ticks must be a positive whole number");
+  const hasFlattenOptions =
+    sellFloor !== undefined || buyCeiling !== undefined || lots !== undefined;
+  if (command === "flatten" && action === "start" && extra.length === 0 && ticks === undefined) {
+    if ((sellFloor === undefined) === (buyCeiling === undefined)) {
+      throw new Error("specify exactly one of --sell-floor-ticks or --buy-ceiling-ticks");
     }
+    const limit =
+      sellFloor === undefined
+        ? { buyCeilingTicks: readPositiveInteger("--buy-ceiling-ticks", buyCeiling) }
+        : { sellFloorTicks: readPositiveInteger("--sell-floor-ticks", sellFloor) };
+    return {
+      request: {
+        command: "flatten-start",
+        ...limit,
+        maxLots: readPositiveInteger("--max-lots", lots),
+      },
+      bot,
+    };
+  }
+  if (hasFlattenOptions) throw new Error("closing price and size options require flatten start");
+  if (
+    command === "flatten" &&
+    (action === "status" || action === "resume") &&
+    extra.length === 0 &&
+    ticks === undefined
+  )
+    return { request: { command: `flatten-${action}` }, bot };
+
+  if (command === "ladder" && action === "set" && extra.length === 0) {
+    const nearTicks = readPositiveInteger("--near-ticks", ticks);
     return { request: { command: "ladder-set", nearTicks }, bot };
   }
   if (command === "ladder" && action === "reset" && extra.length === 0 && ticks === undefined) {

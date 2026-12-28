@@ -164,6 +164,28 @@ including expiry widening. The response confirms the setting in memory. Orders
 are updated through normal quote maintenance, and a process restart clears the
 override.
 
+### Flatten a running bot's position
+
+Use a sell floor for a long position or a buy ceiling for a short position.
+Prices are in whole ticks. One lot is one contract. These commands use the
+same bot name and socket as `status`.
+
+```bash
+pnpm bot flatten start --sell-floor-ticks "$SELL_FLOOR_TICKS" --max-lots "$MAX_CLOSE_LOTS" --bot maker1
+pnpm bot flatten start --buy-ceiling-ticks "$BUY_CEILING_TICKS" --max-lots "$MAX_CLOSE_LOTS" --bot maker1
+pnpm bot flatten status --bot maker1
+pnpm bot flatten resume --bot maker1
+```
+
+Run one `start` command. It pauses normal trading, cancels resting orders, and
+starts closing the position at the specified price limit. `--max-lots` caps
+each attempt. The bot also applies its configured order-size limits. Status
+reports the target epoch, signed remaining inventory in protocol size units,
+the phase (`inactive`, `draining`, `closing`, `flat`, or `blocked`), and any reason the bot
+is waiting. After confirming a flat position, the process stays paused until
+`resume`. Resuming requires reconciled orders and inventory and can re-enable
+trading with a remaining position. A process restart clears flatten mode.
+
 By default sockets are created under `/tmp` with this naming pattern:
 `/tmp/gammaswap-<bot-name>-bot.sock`. To use another directory, set
 `CONTROL_SOCKET_DIR` consistently in the PM2 profile and when invoking the CLI:
