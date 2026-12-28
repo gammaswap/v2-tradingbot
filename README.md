@@ -118,7 +118,7 @@ intents, cooldowns, and websocket feeds, so multiple independent bots can run
 in the same process. The current implementation creates private websocket
 connections per bot; websocket multiplexing can be added separately later.
 
-## Query a repository-run bot
+## Control a repository-run bot
 
 The executable started by `main.ts` exposes a local control socket. With PM2,
 the socket name is derived from `BOT_NAME`, so these
@@ -149,6 +149,20 @@ probabilities between 0 and 1. Protocol integers such as oracle prices and
 epochs are returned as strings to preserve precision. `fair-value` returns the
 fair-value estimate, oracle information, and the best available reference
 price. These commands do not submit, cancel, or modify orders.
+
+On a maker bot using `LADDER_PRICE_MODEL=2`, set or reset near spacing while
+the bot is running.
+
+```bash
+pnpm bot ladder set --near-ticks 10 --bot maker1
+pnpm bot ladder reset --bot maker1
+```
+
+`set` accepts 1–499 whole ticks per side and prints the active override as
+`ladderNearTicksOverride`. `reset` prints `null` and restores automatic spacing,
+including expiry widening. The response confirms the setting in memory. Orders
+are updated through normal quote maintenance, and a process restart clears the
+override.
 
 By default sockets are created under `/tmp` with this naming pattern:
 `/tmp/gammaswap-<bot-name>-bot.sock`. To use another directory, set

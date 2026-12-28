@@ -956,22 +956,28 @@ describe("active quote batches", () => {
     expect(context.nextQuote).toBe(Date.now() + 1_000);
   });
 
-  it("uses the model-2 near-spacing override instead of expiry widening", async () => {
-    Object.assign(botContext.config, {
-      LADDER_PRICE_MODEL: 2,
-      LEVEL_SPACING_NEAR: 25_000,
-      LEVEL_SPACING_GROWTH: 1.5,
-      QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: 60,
-    });
-    botContext.state.ladderNearTicksOverride = 100;
-    vi.setSystemTime(1_700_000_870_000);
-    setFairValue(500_000);
+  it.each([
+    { override: 100, expectedPrices: [350_000, 400_000, 600_000, 650_000] },
+    { override: null, expectedPrices: [378_000, 418_000, 582_000, 622_000] },
+  ])(
+    "uses model-2 spacing $override during the expiry window",
+    async ({ override, expectedPrices }) => {
+      Object.assign(botContext.config, {
+        LADDER_PRICE_MODEL: 2,
+        LEVEL_SPACING_NEAR: 25_000,
+        LEVEL_SPACING_GROWTH: 1.5,
+        QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: 60,
+      });
+      botContext.state.ladderNearTicksOverride = override;
+      vi.setSystemTime(1_700_000_870_000);
+      setFairValue(500_000);
 
-    await runBatch();
+      await runBatch();
 
-    const prices = apiSendOrder.mock.calls.map(([, order]) => order.price);
-    expect(prices.sort((a, b) => a - b)).toEqual([350_000, 400_000, 600_000, 650_000]);
-  });
+      const prices = apiSendOrder.mock.calls.map(([, order]) => order.price);
+      expect(prices.sort((a, b) => a - b)).toEqual(expectedPrices);
+    },
+  );
 
   it.each([
     { override: 10, baseSpacing: 12_000 },

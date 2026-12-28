@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Wallet } from "ethers";
+import { RuntimeEventQueue } from "../src/runtime/events.js";
 import {
   TradingBot,
   validateTradingBotOptions,
@@ -24,6 +25,23 @@ describe("TradingBot options", () => {
   });
 
   const createBot = (weight: number) => new TradingBot(createOptions(weight));
+
+  it.each([
+    { ladderModel: "equidistant", isTaker: false },
+    { ladderModel: "growth-space", isTaker: true },
+  ] as const)(
+    "rejects live ladder updates for $ladderModel with isTaker=$isTaker",
+    ({ ladderModel, isTaker }) => {
+      const bot = new TradingBot({ ...createOptions(1), quote: { ladderModel }, isTaker });
+      bot["running"] = true;
+      const queue = new RuntimeEventQueue();
+
+      expect(() => bot["setLadderNearTicks"](10, queue)).toThrow(
+        "requires a maker bot using LADDER_PRICE_MODEL=2",
+      );
+      expect(queue.drain()).toEqual([]);
+    },
+  );
 
   it("uses the default oracle notification threshold and interval", () => {
     const bot = createBot(1);
