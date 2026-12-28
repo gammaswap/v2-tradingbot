@@ -1,7 +1,8 @@
 import type { BalanceTracking } from "./accountBalance.js";
-import { CFG } from "../config/config.js";
+import { CFG, type Side } from "../config/config.js";
 import { decodeAssetId, getSymbolIdFromAssetId } from "../utils/assetIdUtils.js";
 import type { Asset, BookSnapshot, PendingOrder, OrderKey } from "../utils/types.js";
+import type { RuntimeEventQueue } from "./events.js";
 import type { OwnOrderTrackingState } from "./ownOrders.js";
 import { TreeMap } from "data-structure-typed";
 
@@ -59,7 +60,18 @@ export type SharpMovePause = {
   nextVerificationAt: number;
 };
 
+export type FlattenState = {
+  epoch: bigint;
+  phase: "draining" | "closing" | "flat" | "blocked";
+  side: Side;
+  limitPrice: number;
+  maxSize: number;
+  nextAttemptAt: number;
+  reason?: string;
+};
+
 export type RuntimeState = {
+  flatten: FlattenState | null;
   makerQuoteReference: { epoch: bigint; price: number } | null;
   ladderNearTicksOverride: number | null;
   ladderSpacingRevision: number;
@@ -155,6 +167,7 @@ export function retainUnresolvedEpoch(state: RuntimeState, streamSeq: bigint | n
 export function createInitialState(config = CFG): RuntimeState {
   return {
     ...emptyOrderState(),
+    flatten: null,
     settlingEpochs: new Map(),
     asset: null,
     periodLength: null,
@@ -194,6 +207,17 @@ export function createInitialState(config = CFG): RuntimeState {
     account: "",
     lastTradeTime: 0,
   };
+}
+
+export function startFlatten(
+  state: RuntimeState,
+  queue: RuntimeEventQueue,
+  options: Pick<FlattenState, "side" | "limitPrice" | "maxSize">,
+): void {
+  if (state.flatten !== null) throw new Error("flatten mode is already active");
+
+  state.flatten = { ...options, epoch: state.epoch, phase: "draining", nextAttemptAt: 0 };
+  queue.publish({ type: "flatten-changed" });
 }
 
 export function initializePeriodLength(state: RuntimeState, assetId: bigint): void {

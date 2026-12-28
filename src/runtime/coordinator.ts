@@ -419,6 +419,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   context.bookReady =
     bookReady && !localBook.needsResync && !localBook.closed && STATE.book?.epoch === STATE.epoch;
   const tradingEnabled =
+    STATE.flatten === null &&
     !newerEpochObserved(context.privateStream) &&
     (CFG.IS_TAKER || STATE.sharpMovePause?.epoch !== STATE.epoch) &&
     !context.balanceRefreshPending &&
@@ -497,7 +498,7 @@ function processEvents(
       settlementRefreshDue = true;
     } else if (event.type === "oracle-state-changed") {
       oracleChanged = true;
-    } else if (event.type === "quote-settings-changed") {
+    } else if (event.type === "quote-settings-changed" || event.type === "flatten-changed") {
       quoteUpdateDue = true;
     } else if (
       event.type === "book-price-changed" &&

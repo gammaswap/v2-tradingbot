@@ -45,7 +45,7 @@ const { startOracleFeed } = await import("../src/runtime/oracle.js");
 const { runCoordinatorStep } = await import("../src/runtime/coordinator.js");
 const { SharpMoveProtection } = await import("../src/runtime/sharpMove.js");
 const { runMarketDataLoop } = await import("../src/runtime/marketData.js");
-const { STATE } = await import("../src/runtime/state.js");
+const { STATE, startFlatten } = await import("../src/runtime/state.js");
 const {
   cancelAllOrders,
   cancelAllOpenOrdersOnShutdown,
@@ -1022,6 +1022,41 @@ describe("active quote batches", () => {
     expect(submitReplacement).not.toHaveBeenCalled();
     expect(apiSendOrder).not.toHaveBeenCalled();
   });
+
+  it.each(["maker", "replacement", "IOC"])(
+    "drops a prepared %s order when flattening starts before submission",
+    async (kind) => {
+      const state = botContext.state;
+      if (kind === "replacement") addPendingBuy("old", 300_000);
+      if (kind === "IOC") {
+        Object.assign(botContext.config, {
+          IS_TAKER: true,
+          WIPE_LEVELS: 1,
+          AGGRESSION_MODEL: "edge",
+        });
+        state.book!.asks = [{ price: 400_000, size: 2_000_000, orderCount: 1, orders: [] }];
+      }
+      const queue = new RuntimeEventQueue();
+      const postOrder = vi.fn();
+      const submit = kind === "replacement" ? apiCancelReplaceOrder : apiSendOrder;
+      submit.mockImplementation(async (_wallet, _order, prepare) => {
+        if (state.flatten === null) {
+          startFlatten(state, queue, { side: "sell", limitPrice: 400_000, maxSize: 1_000_000 });
+        }
+        prepare("order-hash", "request-hash");
+        postOrder();
+        return accepted;
+      });
+
+      if (kind === "IOC") await runWithBotContext(botContext, () => runAggression(wallet));
+      else expect(await runBatch()).toBe("paused");
+
+      expect(submit).toHaveBeenCalled();
+      expect(postOrder).not.toHaveBeenCalled();
+      expect(botContext.orderIntents.getOutstanding()).toEqual([]);
+      expect(queue.drain()).toEqual([{ type: "flatten-changed" }]);
+    },
+  );
 
   describe("placements alongside pending cancellations", () => {
     function setup(balance = 1_000_000_000n, price = 300_000) {

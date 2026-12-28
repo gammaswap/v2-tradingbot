@@ -12,7 +12,7 @@ import {
   createLocalOrderBookState,
   installBookSnapshot,
 } from "../src/runtime/orderbookReducer.js";
-import { createInitialState } from "../src/runtime/state.js";
+import { createInitialState, startFlatten } from "../src/runtime/state.js";
 import type { Asset } from "../src/utils/types.js";
 
 const apiGetBook = vi.fn();
@@ -96,6 +96,7 @@ beforeEach(() => {
   STATE.resolvedEpoch = null;
   STATE.expiredEpoch = null;
   STATE.aggressionBlockedEpoch = null;
+  STATE.flatten = null;
   STATE.sharpMovePause = null;
   STATE.pending.clear();
 });
@@ -534,6 +535,22 @@ describe("coordinator step", () => {
 
     expect(runQuoteMaintenance).toHaveBeenCalledOnce();
   });
+
+  it.each([false, true])(
+    "blocks normal orders while flatten mode is active (taker=%s)",
+    async (isTaker) => {
+      // @ts-ignore
+      RUNTIME_CFG.IS_TAKER = isTaker;
+      const ctx = context();
+      const step = runCoordinatorStep(ctx);
+      startFlatten(STATE, ctx.queue, { side: "sell", limitPrice: 400_000, maxSize: 1_000_000 });
+      await step;
+
+      expect(STATE.flatten).toMatchObject({ epoch: STATE.epoch, phase: "draining" });
+      expect(runQuoteMaintenance).not.toHaveBeenCalled();
+      expect(runAggression).not.toHaveBeenCalled();
+    },
+  );
 
   it("wakes for reconciliation between quotes and schedules the next refresh from completion", async () => {
     const ctx = context();

@@ -541,6 +541,10 @@ function streamReady(stream?: PrivateStream): boolean {
 
 class LocalSubmissionSkipped extends Error {}
 
+function assertNormalTradingAllowed(): void {
+  if (STATE.flatten !== null) throw new LocalSubmissionSkipped("flatten mode is active");
+}
+
 function prepareFundedOrder(intent: TrackedOrderIntent, hash: string, usingLocal: boolean): void {
   if (intent.kind === "cancel") return;
   if (
@@ -638,7 +642,7 @@ export async function runQuoteMaintenance(
     logger.debug("quote maintenance skipped: bot is configured as taker");
     return;
   }
-  if (STATE.sharpMovePause?.epoch === STATE.epoch) return "paused";
+  if (STATE.flatten !== null || STATE.sharpMovePause?.epoch === STATE.epoch) return "paused";
   logger.info("=============runQuoteMaintenance:start============================");
   const book = STATE.book;
   if (!book) return;
@@ -654,7 +658,7 @@ export async function runQuoteMaintenance(
 
   if (!streamReady(stream)) return "paused";
   await reconcileQuoteIntents(wallet, stream);
-  if (!streamReady(stream) || book.epoch !== STATE.epoch) return "paused";
+  if (STATE.flatten !== null || !streamReady(stream) || book.epoch !== STATE.epoch) return "paused";
 
   if (!canTradeCurrentAsset(STATE)) return;
   if (shouldPauseForFairValue(book)) return "paused";
@@ -765,6 +769,7 @@ export async function runQuoteMaintenance(
   const checkBatch = (): "current" | "reprice" | "paused" => {
     const currentBook = STATE.book;
     if (
+      STATE.flatten !== null ||
       STATE.sharpMovePause?.epoch === batchEpoch ||
       !streamReady(stream) ||
       !currentBook ||
@@ -873,6 +878,7 @@ export async function runQuoteMaintenance(
           replacementNonce: intent.replacementNonce!,
         },
         (replacementHash, requestHash) => {
+          assertNormalTradingAllowed();
           if (ladderSpacingChanged()) throw new LocalSubmissionSkipped("ladder spacing changed");
           prepareFundedOrder(intent, replacementHash, usingLocal);
           intent.requestHash = requestHash;
@@ -1000,6 +1006,7 @@ export async function runQuoteMaintenance(
           nonce: intent.nonce,
         },
         (orderHash) => {
+          assertNormalTradingAllowed();
           if (ladderSpacingChanged()) throw new LocalSubmissionSkipped("ladder spacing changed");
           if (
             cancellationsBlocking &&
@@ -1284,6 +1291,7 @@ async function reconcileQuoteIntents(wallet: Wallet, stream?: PrivateStream): Pr
 }
 
 export async function runAggression(wallet: Wallet) {
+  if (STATE.flatten !== null) return;
   if (!CFG.IS_TAKER) {
     logger.debug("aggression skipped: bot is configured as maker");
     return;
@@ -1438,6 +1446,7 @@ export async function runAggression(wallet: Wallet) {
         nonce: intent.nonce,
       },
       (orderHash) => {
+        assertNormalTradingAllowed();
         prepareFundedOrder(intent, orderHash, usingLocal);
         intent.requestHash = orderHash;
       },
