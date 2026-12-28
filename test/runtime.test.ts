@@ -882,6 +882,25 @@ describe("active quote batches", () => {
   const runBatch = (stream = liveStream()) =>
     runWithBotContext(botContext, () => runQuoteMaintenance(wallet, stream));
 
+  function flattenCoordinatorContext() {
+    const localBook = createLocalOrderBookState(123n);
+    installBookSnapshot(localBook, botContext.state.book!);
+    return {
+      wallet,
+      localBook,
+      queue: new RuntimeEventQueue(),
+      privateStream: liveStream(),
+      bookReady: true,
+      assetReady: true,
+      nextPrivateRefresh: Infinity,
+      nextEpochCheck: Infinity,
+      epochRefreshRequested: false,
+      nextQuote: Infinity,
+      nextAggression: Infinity,
+      balanceRefreshPending: false,
+    };
+  }
+
   beforeEach(() => {
     vi.setSystemTime(1_700_000_000_000);
     botContext = createBotContext({
@@ -1057,6 +1076,91 @@ describe("active quote batches", () => {
       expect(queue.drain()).toEqual([{ type: "flatten-changed" }]);
     },
   );
+
+  it("cancels resting orders and waits for a position snapshot covering their removal", async () => {
+    const context = flattenCoordinatorContext();
+    const state = botContext.state;
+    addPendingBuy("resting", 400_000, 2_000_000);
+    startFlatten(state, context.queue, { side: "sell", limitPrice: 400_000, maxSize: 1_000_000 });
+    apiCancelOrder.mockResolvedValue({ data: { status: "CANCELLED" } });
+    apiGetPending.mockResolvedValue({ assetId: 123n, epoch: 4n, seqId: 3n, buys: [], sells: [] });
+    apiGetBalance.mockResolvedValue({ balance: 1_000_000_000n, pending: 0n, txId: 3n });
+    const oldPosition = {
+      assetId: 123n,
+      epoch: 4n,
+      bookSeqId: 2n,
+      size: 5_000_000n,
+      side: false,
+      txId: 2n,
+    };
+    apiGetPosition
+      .mockResolvedValueOnce(oldPosition)
+      .mockResolvedValueOnce(oldPosition)
+      .mockResolvedValue({ ...oldPosition, bookSeqId: 3n, size: 7_000_000n, txId: 3n });
+
+    await runWithBotContext(botContext, () => runCoordinatorStep(context));
+    expect(apiCancelOrder).toHaveBeenCalledExactlyOnceWith(
+      wallet,
+      4n,
+      "resting",
+      expect.any(BigInt),
+      expect.any(Function),
+    );
+    expect(state.flatten?.phase).toBe("draining");
+
+    const step = () => runWithBotContext(botContext, () => runCoordinatorStep(context));
+    const stale = step();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await stale;
+    expect(state.flatten).toMatchObject({
+      phase: "draining",
+      reason: expect.stringContaining("position snapshot"),
+    });
+    expect(state.invBase).toBe(5_000_000);
+
+    const fresh = step();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await fresh;
+    expect(state.invBase).toBe(7_000_000);
+    expect(state.flatten?.phase).toBe("closing");
+    expect(apiCancelOrder).toHaveBeenCalledOnce();
+    expect(apiSendOrder).not.toHaveBeenCalled();
+  });
+
+  it("keeps draining while an earlier order submission is uncertain", async () => {
+    const context = flattenCoordinatorContext();
+    const state = botContext.state;
+    const intent = botContext.orderIntents.getOrCreate({
+      kind: "place",
+      assetId: "123",
+      epoch: 4n,
+      slot: "old",
+      side: "buy",
+      size: 1_000_000,
+      price: 400_000,
+    });
+    botContext.orderIntents.markUnknown(intent);
+    startFlatten(state, context.queue, { side: "sell", limitPrice: 400_000, maxSize: 1_000_000 });
+    apiGetPending.mockResolvedValue({ assetId: 123n, epoch: 4n, seqId: 3n, buys: [], sells: [] });
+    apiGetBalance.mockResolvedValue({ balance: 1_000_000_000n, pending: 0n, txId: 3n });
+    apiGetPosition.mockResolvedValue({
+      assetId: 123n,
+      epoch: 4n,
+      bookSeqId: 3n,
+      size: 0n,
+      side: false,
+      txId: 3n,
+    });
+
+    await runWithBotContext(botContext, () => runCoordinatorStep(context));
+
+    expect(state.flatten).toMatchObject({
+      phase: "draining",
+      reason: expect.stringContaining("outstanding order"),
+    });
+    expect(botContext.orderIntents.getOutstanding()).toEqual([intent]);
+    expect(apiSendOrder).not.toHaveBeenCalled();
+  });
 
   describe("placements alongside pending cancellations", () => {
     function setup(balance = 1_000_000_000n, price = 300_000) {

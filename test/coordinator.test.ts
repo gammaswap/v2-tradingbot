@@ -21,6 +21,7 @@ vi.mock("../src/api/api.js", () => ({ apiGetBook }));
 const refreshAccountBalance = vi.fn();
 const refreshPrivateState = vi.fn().mockResolvedValue(undefined);
 const runAggression = vi.fn().mockResolvedValue(undefined);
+const reconcileOrderIntents = vi.fn().mockResolvedValue(true);
 const reconcileSettlingEpochs = vi.fn();
 const recoverUnknownOrderIntents = vi.fn();
 const runAssetEpochCheck = vi.fn();
@@ -33,6 +34,7 @@ vi.mock("../src/runtime/loops.js", () => ({
   refreshAccountBalance,
   refreshPrivateState,
   runAggression,
+  reconcileOrderIntents,
   runAssetEpochCheck,
   reconcileSettlingEpochs,
   recoverUnknownOrderIntents,
@@ -551,6 +553,19 @@ describe("coordinator step", () => {
       expect(runAggression).not.toHaveBeenCalled();
     },
   );
+
+  it("keeps normal trading paused when the flatten epoch has rolled over", async () => {
+    const ctx = context();
+    STATE.epoch = 0n;
+    startFlatten(STATE, ctx.queue, { side: "sell", limitPrice: 400_000, maxSize: 1_000_000 });
+    STATE.epoch = 1n;
+
+    await runCoordinatorStep(ctx);
+
+    expect(STATE.flatten).toMatchObject({ epoch: 0n, phase: "blocked" });
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
+    expect(runAggression).not.toHaveBeenCalled();
+  });
 
   it("wakes for reconciliation between quotes and schedules the next refresh from completion", async () => {
     const ctx = context();

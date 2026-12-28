@@ -10,6 +10,7 @@ import {
 import {
   cancelQuotesForExpiredEpoch,
   cancelQuotesWhileStale,
+  reconcileOrderIntents,
   reconcileSettlingEpochs,
   recoverUnknownOrderIntents,
   refreshAccountBalance,
@@ -27,20 +28,21 @@ import {
   type PrivateStream,
 } from "./marketData.js";
 import { hasFreshFairValue, LADDER_PRICE_MODEL, shouldPauseForFairValue } from "./strategy.js";
-import { canTradeCurrentAsset, isCurrentEpochExpired } from "./tradingGuards.js";
+import { canTradeCurrentAsset, isCurrentEpochExpired, isEpochResolved } from "./tradingGuards.js";
 import {
   closeOrderBook,
   createLocalOrderBookState,
   type LocalOrderBookState,
 } from "./orderbookReducer.js";
 import { errorMessage, jitter, nowMs } from "../utils/utils.js";
-import type { SharpMovePause } from "./state.js";
+import type { FlattenState, SharpMovePause } from "./state.js";
 import { Logger } from "../utils/logger.js";
 
 const logger = new Logger("coordinator");
 
 const EPOCH_CHECK_MS = 1_000;
 const SHARP_MOVE_VERIFICATION_RETRY_MS = 5_000;
+const FLATTEN_DRAIN_RETRY_MS = 1_000;
 
 function nextExpiryWidenQuoteAt(now: number): number {
   const windowSeconds = CFG.QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS;
@@ -178,6 +180,82 @@ async function refreshCoordinatorState(context: CoordinatorStepContext): Promise
   return baseline != null;
 }
 
+function flattenStreamReady(context: CoordinatorStepContext): boolean {
+  return (
+    !context.signal?.aborted &&
+    context.bookReady &&
+    context.assetReady &&
+    !context.localBook.needsResync &&
+    !context.localBook.closed &&
+    !context.privateStream.disconnected &&
+    context.privateStream.seqId != null &&
+    !newerEpochObserved(context.privateStream) &&
+    canTradeCurrentAsset(STATE)
+  );
+}
+
+async function drainFlattenOrders(context: CoordinatorStepContext, flatten: FlattenState) {
+  if (
+    flatten.epoch !== STATE.epoch ||
+    isCurrentEpochExpired(STATE) ||
+    isEpochResolved(STATE, flatten.epoch)
+  ) {
+    flatten.phase = "blocked";
+    flatten.reason = "The flatten epoch is no longer tradable";
+    return;
+  }
+
+  flatten.nextAttemptAt = nowMs() + FLATTEN_DRAIN_RETRY_MS;
+  if (!flattenStreamReady(context)) {
+    flatten.reason = "Waiting for the order stream to synchronize";
+    return;
+  }
+
+  for (const order of STATE.pending.values()) {
+    INTENTS.getOrCreate({
+      kind: "cancel",
+      assetId: CFG.ASSET_ID,
+      epoch: flatten.epoch,
+      slot: order.id,
+      targetOrderHash: order.id,
+    });
+  }
+  const ordersCancelled = await reconcileOrderIntents(context.wallet, context.privateStream);
+  if (STATE.flatten !== flatten || STATE.epoch !== flatten.epoch || context.signal?.aborted) return;
+
+  // A cancellation can race a fill. Read orders and inventory together after the cancel pass.
+  const refreshed = await refreshCoordinatorState(context);
+  if (STATE.flatten !== flatten || STATE.epoch !== flatten.epoch || context.signal?.aborted) return;
+
+  context.balanceRefreshPending = !refreshed || STATE.balanceTracking.requiredTxId > 0n;
+  const inventory = STATE.inventorySeq;
+  const orderSequence = STATE.ownOrders.seqId;
+  if (!ordersCancelled || STATE.pending.size > 0) {
+    flatten.reason = "Waiting for resting orders to clear";
+  } else if (
+    INTENTS.getOutstanding().some((intent) => intent.epoch === flatten.epoch) ||
+    Array.from(STATE.ownOrders.orders.values()).some(
+      (tracked) =>
+        tracked.submissionPending || tracked.status === "submitted" || tracked.status === "open",
+    )
+  ) {
+    flatten.reason = "Waiting for outstanding order submissions to reconcile";
+  } else if (
+    context.balanceRefreshPending ||
+    !flattenStreamReady(context) ||
+    inventory?.epoch !== flatten.epoch ||
+    STATE.ownOrders.epoch !== flatten.epoch ||
+    orderSequence == null ||
+    inventory.seqId < orderSequence
+  ) {
+    flatten.reason = "Waiting for a position snapshot that covers the order updates";
+  } else {
+    flatten.phase = "closing";
+    flatten.nextAttemptAt = 0;
+    delete flatten.reason;
+  }
+}
+
 function verificationDeadline(context: CoordinatorStepContext): number {
   const pause = STATE.sharpMovePause;
   if (
@@ -239,7 +317,14 @@ function recoveryDeadline(context: CoordinatorStepContext): number {
 
 export async function runCoordinatorStep(context: CoordinatorStepContext): Promise<void> {
   const { queue, localBook, wallet } = context;
-  const nextTradingAction = CFG.IS_TAKER ? context.nextAggression : context.nextQuote;
+  const flatten = STATE.flatten;
+  const nextTradingAction = flatten
+    ? flatten.phase === "draining"
+      ? flatten.nextAttemptAt
+      : Infinity
+    : CFG.IS_TAKER
+      ? context.nextAggression
+      : context.nextQuote;
   const nextRefresh =
     context.privateStream.disconnected || localBook.closed ? Infinity : context.nextPrivateRefresh;
   const nextAction = Math.min(
@@ -418,8 +503,15 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
 
   context.bookReady =
     bookReady && !localBook.needsResync && !localBook.closed && STATE.book?.epoch === STATE.epoch;
+  const currentFlatten = STATE.flatten;
+  if (currentFlatten) {
+    if (currentFlatten.phase === "draining" && nowMs() >= currentFlatten.nextAttemptAt) {
+      await drainFlattenOrders(context, currentFlatten);
+    }
+    return;
+  }
+
   const tradingEnabled =
-    STATE.flatten === null &&
     !newerEpochObserved(context.privateStream) &&
     (CFG.IS_TAKER || STATE.sharpMovePause?.epoch !== STATE.epoch) &&
     !context.balanceRefreshPending &&
