@@ -5,7 +5,7 @@ import { protocolValueToSafeNumber } from "../utils/protocolMath.js";
 import { getOrderKey } from "../utils/utils.js";
 import { isEpochResolved } from "./tradingGuards.js";
 import type { EpochOrderState } from "./state.js";
-import type { TrackedOrderIntent } from "./orderIntent.js";
+import { FLATTEN_ORDER_SLOT, type TrackedOrderIntent } from "./orderIntent.js";
 import {
   RUNTIME_ORDER_INTENTS as INTENTS,
   RUNTIME_CFG as CFG,
@@ -253,8 +253,12 @@ export function reconcileOwnOrderSnapshot(
   for (const intent of INTENTS.getOutstanding()) {
     const hash = intent.expectedOrderHash;
     if (intent.epoch !== snapshot.epoch || !hash) continue;
-    // Saved request results are resolved only after the whole private refresh succeeds.
-    if (intent.status === "unknown" && intent.recoveryStatus) {
+    // An uncertain flatten IOC needs a terminal update or receipt. Absence alone is ambiguous.
+    // Saved receipts are applied only after the whole private refresh succeeds.
+    if (
+      intent.status === "unknown" &&
+      (intent.recoveryStatus || intent.slot === FLATTEN_ORDER_SLOT)
+    ) {
       awaitingTargetClosure.add(hash);
       continue;
     }
@@ -356,7 +360,7 @@ export function processOwnMarketUpdate(
     } else if (intent.expectedOrderHash === tracked.order.id && tracked.status !== "submitted") {
       if (tracked.status === "filled") INTENTS.markCompleted(intent, "order-filled");
       else if (tracked.status === "cancelled") INTENTS.markCompleted(intent, "order-cancelled");
-      else
+      else if (intent.slot !== FLATTEN_ORDER_SLOT)
         INTENTS.markCompleted(
           intent,
           update.type === "trade" ? "order-partially-filled" : "order-accepted",

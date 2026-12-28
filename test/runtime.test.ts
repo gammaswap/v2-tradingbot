@@ -3,7 +3,7 @@ import { RuntimeEventQueue } from "../src/runtime/events.js";
 import { createLocalOrderBookState, installBookSnapshot } from "../src/runtime/orderbookReducer.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ZeroHash } from "ethers";
-import { HttpResponseError } from "@gammaswap/v2-exchange-sdk";
+import { HttpResponseError, TimeInForce } from "@gammaswap/v2-exchange-sdk";
 import { performance } from "node:perf_hooks";
 import { Logger } from "../src/utils/logger.js";
 import type { OrderStatusResponse } from "@gammaswap/v2-exchange-sdk";
@@ -56,6 +56,7 @@ const {
   refreshPrivateState,
   runAssetEpochCheck,
   runAggression,
+  runFlattenClose,
   runQuoteMaintenance,
 } = await import("../src/runtime/loops.js");
 const { ORDER_INTENTS } = await import("../src/runtime/orderIntent.js");
@@ -1160,6 +1161,160 @@ describe("active quote batches", () => {
     });
     expect(botContext.orderIntents.getOutstanding()).toEqual([intent]);
     expect(apiSendOrder).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { inventory: 3_500_000, side: "sell", maxSize: 5_000_000, expectedSize: 3_000_000 },
+    { inventory: -7_000_000, side: "buy", maxSize: 2_000_000, expectedSize: 2_000_000 },
+    { inventory: 8_000_000, side: "sell", maxSize: 9_000_000, expectedSize: 4_000_000 },
+  ] as const)(
+    "closes $inventory on the $side side within its price and size limits",
+    async ({ inventory, side, maxSize, expectedSize }) => {
+      const state = botContext.state;
+      const price = 450_000;
+      const levels = side === "sell" ? state.book!.bids : state.book!.asks;
+      levels.push(
+        { price, size: 4_000_000, orderCount: 1, orders: [] },
+        {
+          price: side === "sell" ? price - 1_000 : price + 1_000,
+          size: 8_000_000,
+          orderCount: 1,
+          orders: [],
+        },
+      );
+      state.bookUpdatedAtMs = Date.now();
+      state.invBase = inventory;
+      state.inventorySeq = { epoch: 4n, seqId: 1n };
+      Object.assign(state.ownOrders, { epoch: 4n, seqId: 1n });
+      startFlatten(state, new RuntimeEventQueue(), { side, limitPrice: price, maxSize });
+      const flatten = state.flatten!;
+      flatten.phase = "closing";
+      apiSendOrder.mockImplementationOnce(async (_wallet, _order, prepare) => {
+        prepare("close-order");
+        return { request: { orderHash: "close-order" }, data: { status: "FILLED" } };
+      });
+
+      await runWithBotContext(botContext, () => runFlattenClose(wallet, flatten, liveStream()));
+
+      expect(apiSendOrder).toHaveBeenCalledExactlyOnceWith(
+        wallet,
+        expect.objectContaining({
+          epoch: 4n,
+          side,
+          price,
+          size: expectedSize,
+          tif: TimeInForce.IOC,
+        }),
+        expect.any(Function),
+      );
+      expect(flatten.phase).toBe("draining");
+      expect(state.invBase).toBe(inventory);
+    },
+  );
+
+  it("reconciles a partial IOC before closing only the remainder and stays paused once flat", async () => {
+    const state = botContext.state;
+    const context = flattenCoordinatorContext();
+    const step = async (advanceMs = 0) => {
+      const task = runWithBotContext(botContext, () => runCoordinatorStep(context));
+      await vi.advanceTimersByTimeAsync(advanceMs);
+      await task;
+    };
+    botContext.config.BOOK_STALE_MS = 60_000;
+    state.bookUpdatedAtMs = Date.now();
+    state.book!.bids.push({ price: 400_000, size: 10_000_000, orderCount: 1, orders: [] });
+    startFlatten(state, context.queue, { side: "sell", limitPrice: 400_000, maxSize: 5_000_000 });
+    const flatten = state.flatten!;
+    const position = {
+      assetId: 123n,
+      epoch: 4n,
+      bookSeqId: 3n,
+      size: 5_000_000n,
+      side: false,
+      txId: 3n,
+    };
+    apiGetPosition.mockImplementation(async () => ({ ...position }));
+    apiGetBalance.mockResolvedValue({ balance: 1_000_000_000n, pending: 0n, txId: 3n });
+    apiGetPending.mockResolvedValue({ assetId: 123n, epoch: 4n, seqId: 3n, buys: [], sells: [] });
+    apiSendOrder
+      .mockImplementationOnce(async (_wallet, _order, prepare) => {
+        prepare("first-close");
+        return { request: { orderHash: "first-close" }, data: { status: "PARTIALLY_FILLED" } };
+      })
+      .mockImplementationOnce(async (_wallet, _order, prepare) => {
+        prepare("second-close");
+        return { request: { orderHash: "second-close" }, data: { status: "FILLED" } };
+      });
+    const receipt = {
+      hash: "first-close",
+      kind: "placement",
+      processingStatus: "completed",
+      outcome: "accepted",
+    };
+    apiGetOrderStatus
+      .mockResolvedValueOnce({
+        ...receipt,
+        order: { hash: "first-close", status: "partially-filled", remainingSize: 3_000_000n },
+      })
+      .mockResolvedValue({
+        ...receipt,
+        order: { hash: "first-close", status: "cancelled", remainingSize: 0n },
+      });
+
+    await step();
+    await step();
+    expect(apiSendOrder.mock.calls.map(([, order]) => order.size)).toEqual([5_000_000]);
+    expect(flatten.phase).toBe("draining");
+
+    position.size = 3_000_000n;
+    await step(1_000);
+    expect(flatten.phase).toBe("draining");
+    expect(apiSendOrder).toHaveBeenCalledOnce();
+
+    await step(1_000);
+    expect(flatten.phase).toBe("closing");
+    await step();
+    expect(apiSendOrder.mock.calls.map(([, order]) => order.size)).toEqual([5_000_000, 3_000_000]);
+    expect(flatten.phase).toBe("draining");
+
+    position.size = 0n;
+    await step(1_000);
+    await step();
+    expect(flatten.phase).toBe("flat");
+    context.queue.publish({ type: "oracle-state-changed" });
+    await step();
+    expect(apiSendOrder).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops a close order if the confirmed position shrinks before submission", async () => {
+    const state = botContext.state;
+    const stream = liveStream();
+    state.book!.bids.push({ price: 400_000, size: 5_000_000, orderCount: 1, orders: [] });
+    state.bookUpdatedAtMs = Date.now();
+    state.invBase = 5_000_000;
+    state.inventorySeq = { epoch: 4n, seqId: 1n };
+    Object.assign(state.ownOrders, { epoch: 4n, seqId: 1n });
+    startFlatten(state, new RuntimeEventQueue(), {
+      side: "sell",
+      limitPrice: 400_000,
+      maxSize: 5_000_000,
+    });
+    const flatten = state.flatten!;
+    flatten.phase = "closing";
+    const postOrder = vi.fn();
+    apiSendOrder.mockImplementationOnce(async (_wallet, _order, prepare) => {
+      state.invBase = 2_000_000;
+      prepare("stale-close");
+      postOrder();
+      return accepted;
+    });
+
+    await runWithBotContext(botContext, () => runFlattenClose(wallet, flatten, stream));
+
+    expect(apiSendOrder).toHaveBeenCalledOnce();
+    expect(postOrder).not.toHaveBeenCalled();
+    expect(botContext.orderIntents.getOutstanding()).toEqual([]);
+    expect(flatten.phase).toBe("draining");
   });
 
   describe("placements alongside pending cancellations", () => {

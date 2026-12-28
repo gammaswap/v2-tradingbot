@@ -2,6 +2,7 @@ import type { BalanceTracking } from "./accountBalance.js";
 import { CFG, type Side } from "../config/config.js";
 import { decodeAssetId, getSymbolIdFromAssetId } from "../utils/assetIdUtils.js";
 import type { Asset, BookSnapshot, PendingOrder, OrderKey } from "../utils/types.js";
+import { assertProtocolPrice, assertProtocolSize } from "../utils/protocolPrice.js";
 import type { RuntimeEventQueue } from "./events.js";
 import type { OwnOrderTrackingState } from "./ownOrders.js";
 import { TreeMap } from "data-structure-typed";
@@ -215,6 +216,8 @@ export function startFlatten(
   options: Pick<FlattenState, "side" | "limitPrice" | "maxSize">,
 ): void {
   if (state.flatten !== null) throw new Error("flatten mode is already active");
+  assertProtocolPrice(options.limitPrice, "flatten price limit");
+  assertProtocolSize(options.maxSize, "flatten maximum size");
 
   state.flatten = { ...options, epoch: state.epoch, phase: "draining", nextAttemptAt: 0 };
   queue.publish({ type: "flatten-changed" });

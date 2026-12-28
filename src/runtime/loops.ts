@@ -27,9 +27,11 @@ import {
   clamp,
   roundToTick,
   roundToOrderLot,
+  roundDownToOrderLot,
 } from "../utils/utils.js";
 import {
   hasFreshFairValue,
+  hasFreshBook,
   midPrice,
   referencePrice,
   shouldPauseForFairValue,
@@ -54,7 +56,11 @@ import {
 import { Wallet, ZeroHash } from "ethers";
 import { markFairValueStale, refreshFairValueFromCachedOracle } from "./fairValue.js";
 import type { PendingOrder, AssetEpochCheckResult, BookSnapshot } from "../utils/types.js";
-import { HttpResponseError, TimeInForce } from "@gammaswap/v2-exchange-sdk";
+import {
+  HttpResponseError,
+  TimeInForce,
+  type OrderStatusResponse,
+} from "@gammaswap/v2-exchange-sdk";
 import { makeQuoteSlot, planOrders } from "./orderPlanner.js";
 import { canTradeCurrentAsset, isCurrentEpochExpired, isEpochResolved } from "./tradingGuards.js";
 import {
@@ -64,9 +70,9 @@ import {
   resolveOwnOrderEpoch,
 } from "./ownOrders.js";
 import { newerEpochObserved, type PrivateStream } from "./marketData.js";
-import type { IntentOutcome, TrackedOrderIntent } from "./orderIntent.js";
+import { FLATTEN_ORDER_SLOT, type IntentOutcome, type TrackedOrderIntent } from "./orderIntent.js";
 import { applyPositionSnapshot } from "./inventory.js";
-import { retainUnresolvedEpoch, type SettlingEpoch } from "./state.js";
+import { retainUnresolvedEpoch, type FlattenState, type SettlingEpoch } from "./state.js";
 import { reconcileAssetEpoch } from "./assetLifecycle.js";
 import { RUNTIME_ORDER_INTENTS as ORDER_INTENTS } from "./context.js";
 import {
@@ -76,12 +82,13 @@ import {
   handlePlaceOrderResponse,
 } from "./intentResponses.js";
 import { RUNTIME_QUOTE_COOLDOWNS as QUOTE_COOLDOWNS } from "./context.js";
-import { PROTOCOL_TICK_SIZE } from "../utils/protocolPrice.js";
+import { PROTOCOL_LOT_SIZE, PROTOCOL_TICK_SIZE } from "../utils/protocolPrice.js";
 import { Logger } from "../utils/logger.js";
 import { measureAsync } from "../utils/timing.js";
 
 const logger = new Logger("loops");
 const STALE_QUOTE_RETRY_MS = 1_000;
+const FLATTEN_CLOSE_RETRY_MS = 1_000;
 
 /**
  * Whether this bot's asset has resting orders in `epoch`. The account's
@@ -1152,6 +1159,21 @@ function finalizeRecoveredOrderIntents(intents: TrackedOrderIntent[], seqId: big
   }
 }
 
+function isTerminalFlattenReceipt(
+  status: OrderStatusResponse,
+  expectedHash: string | null,
+): boolean {
+  if (status.outcome === "rejected") return true;
+  const order = status.order;
+  return (
+    status.outcome === "accepted" &&
+    order != null &&
+    order.hash.toLowerCase() === expectedHash?.toLowerCase() &&
+    (["filled", "cancelled", "expired", "rejected"].includes(order.status) ||
+      (order.status === "partially-filled" && order.remainingSize === 0n))
+  );
+}
+
 /** Save definitive request results; account reconciliation applies them separately. */
 export async function recoverUnknownOrderIntents(): Promise<boolean> {
   const intents = ORDER_INTENTS.getOutstanding().filter((intent) => intent.status === "unknown");
@@ -1175,7 +1197,9 @@ export async function recoverUnknownOrderIntents(): Promise<boolean> {
         if (
           status.processingStatus === "completed" &&
           status.kind === kind &&
-          status.outcome != null
+          status.outcome != null &&
+          (intent.slot !== FLATTEN_ORDER_SLOT ||
+            isTerminalFlattenReceipt(status, intent.expectedOrderHash))
         ) {
           intent.recoveryStatus = status;
         }
@@ -1286,6 +1310,169 @@ async function reconcileQuoteIntents(wallet: Wallet, stream?: PrivateStream): Pr
       view.has(intent.expectedOrderHash)
     ) {
       ORDER_INTENTS.markCompleted(intent);
+    }
+  }
+}
+
+export function flattenReconciliationBlocker(
+  epoch: bigint,
+  submitting?: TrackedOrderIntent,
+): string | undefined {
+  if (STATE.pending.size > 0) return "Waiting for resting orders to clear";
+  if (
+    ORDER_INTENTS.getOutstanding().some(
+      (intent) => intent.epoch === epoch && intent !== submitting,
+    ) ||
+    Array.from(STATE.ownOrders.orders.values()).some(
+      (order) => order.submissionPending || order.status === "submitted" || order.status === "open",
+    )
+  )
+    return "Waiting for outstanding order submissions to reconcile";
+
+  const inventory = STATE.inventorySeq;
+  const orderSequence = STATE.ownOrders.seqId;
+  if (
+    STATE.balanceTracking.requiredTxId > 0n ||
+    inventory?.epoch !== epoch ||
+    STATE.ownOrders.epoch !== epoch ||
+    orderSequence == null ||
+    inventory.seqId < orderSequence
+  )
+    return "Waiting for a position snapshot that covers the order updates";
+}
+
+function flattenExecutableDepth(book: BookSnapshot, flatten: FlattenState): number {
+  const isBuy = flatten.side === "buy";
+  const levels = isBuy ? book.asks : book.bids;
+  const account = STATE.account.toLowerCase();
+  let depth = 0;
+  for (const level of levels) {
+    if (isBuy ? level.price > flatten.limitPrice : level.price < flatten.limitPrice) break;
+    const ownSize = level.orders.reduce(
+      (total, order) => (order.account.toLowerCase() === account ? total + order.size : total),
+      0,
+    );
+    depth += Math.max(0, level.size - ownSize);
+  }
+  return depth;
+}
+
+export async function runFlattenClose(
+  wallet: Wallet,
+  flatten: FlattenState,
+  stream: PrivateStream,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (STATE.flatten !== flatten || flatten.phase !== "closing" || signal?.aborted) return;
+  if (
+    flatten.epoch !== STATE.epoch ||
+    !canTradeCurrentAsset(STATE) ||
+    STATE.aggressionBlockedEpoch === flatten.epoch
+  ) {
+    flatten.phase = "blocked";
+    flatten.reason = "The flatten epoch is no longer tradable for IOC orders";
+    return;
+  }
+
+  flatten.nextAttemptAt = nowMs() + FLATTEN_CLOSE_RETRY_MS;
+  const blocker = flattenReconciliationBlocker(flatten.epoch);
+  if (blocker || !streamReady(stream)) {
+    flatten.phase = "draining";
+    flatten.reason = blocker ?? "Waiting for the order stream to synchronize";
+    return;
+  }
+
+  const inventory = STATE.invBase;
+  if (inventory === 0) {
+    flatten.phase = "flat";
+    delete flatten.reason;
+    return;
+  }
+
+  const side = inventory > 0 ? "sell" : "buy";
+  const price = flatten.limitPrice;
+  if (side !== flatten.side) {
+    flatten.phase = "blocked";
+    flatten.reason = "The configured price limit is for the other side";
+    return;
+  }
+  if (price < CFG.HARD_MIN_PRICE || price > CFG.HARD_MAX_PRICE) {
+    flatten.phase = "blocked";
+    flatten.reason = "The closing price limit is outside the configured price bounds";
+    return;
+  }
+  const book = STATE.book;
+  if (!book || book.epoch !== flatten.epoch || !hasFreshBook(book)) {
+    flatten.reason = "Waiting for a fresh order book";
+    return;
+  }
+
+  const sizeLimit = roundDownToOrderLot(
+    Math.min(Math.abs(inventory), flatten.maxSize, CFG.MAX_AGGRESS_QTY),
+  );
+  if (sizeLimit < PROTOCOL_LOT_SIZE) {
+    flatten.phase = "blocked";
+    flatten.reason = "The remaining position or closing size limit is below one order lot";
+    return;
+  }
+  const executableSize = Math.min(sizeLimit, flattenExecutableDepth(book, flatten));
+  if (executableSize < PROTOCOL_LOT_SIZE) {
+    flatten.reason = "Waiting for liquidity within the closing price limit";
+    return;
+  }
+  const size = capOrderSizeByMargin(side === "buy", executableSize, price);
+  if (size < PROTOCOL_LOT_SIZE) {
+    flatten.reason = "Waiting for enough collateral to close one order lot";
+    return;
+  }
+
+  const intent = ORDER_INTENTS.getOrCreate({
+    kind: "place",
+    assetId: CFG.ASSET_ID,
+    epoch: flatten.epoch,
+    slot: FLATTEN_ORDER_SLOT,
+    side,
+    price,
+    size,
+    timeInForce: TimeInForce.IOC,
+  });
+  const usingLocal = STATE.balanceTracking.verified;
+  try {
+    ORDER_INTENTS.markAttempted(intent);
+    const response = await apiSendOrder(
+      wallet,
+      { epoch: flatten.epoch, side, price, size, tif: TimeInForce.IOC, nonce: intent.nonce },
+      (hash) => {
+        if (
+          STATE.flatten !== flatten ||
+          flatten.phase !== "closing" ||
+          STATE.epoch !== flatten.epoch ||
+          !canTradeCurrentAsset(STATE) ||
+          signal?.aborted ||
+          !streamReady(stream) ||
+          STATE.book !== book ||
+          !hasFreshBook(book) ||
+          STATE.invBase !== inventory ||
+          flattenReconciliationBlocker(flatten.epoch, intent)
+        )
+          throw new LocalSubmissionSkipped("flatten state changed before submission");
+        prepareFundedOrder(intent, hash, usingLocal);
+        intent.requestHash = hash;
+      },
+    );
+    handlePlaceOrderResponse(intent, response);
+  } catch (error: unknown) {
+    if (handleLocalSkip(intent, error)) return;
+    if (!handleOrderRejectionError(intent, error)) {
+      if (intent.expectedOrderHash) ORDER_INTENTS.markUnknown(intent);
+      else ORDER_INTENTS.markUnfulfillable(intent);
+    }
+    logger.warn("flatten close order failed", errorMessage(error));
+  } finally {
+    finishIntentSubmission(intent);
+    if (STATE.flatten === flatten) {
+      flatten.phase = "draining";
+      flatten.reason = "Reconciling the close attempt and current position";
     }
   }
 }

@@ -10,6 +10,7 @@ import {
 import {
   cancelQuotesForExpiredEpoch,
   cancelQuotesWhileStale,
+  flattenReconciliationBlocker,
   reconcileOrderIntents,
   reconcileSettlingEpochs,
   recoverUnknownOrderIntents,
@@ -17,6 +18,7 @@ import {
   refreshPrivateState,
   runAggression,
   runAssetEpochCheck,
+  runFlattenClose,
   runQuoteMaintenance,
 } from "./loops.js";
 import { RuntimeEventQueue, type RuntimeEvent } from "./events.js";
@@ -228,26 +230,12 @@ async function drainFlattenOrders(context: CoordinatorStepContext, flatten: Flat
   if (STATE.flatten !== flatten || STATE.epoch !== flatten.epoch || context.signal?.aborted) return;
 
   context.balanceRefreshPending = !refreshed || STATE.balanceTracking.requiredTxId > 0n;
-  const inventory = STATE.inventorySeq;
-  const orderSequence = STATE.ownOrders.seqId;
-  if (!ordersCancelled || STATE.pending.size > 0) {
-    flatten.reason = "Waiting for resting orders to clear";
-  } else if (
-    INTENTS.getOutstanding().some((intent) => intent.epoch === flatten.epoch) ||
-    Array.from(STATE.ownOrders.orders.values()).some(
-      (tracked) =>
-        tracked.submissionPending || tracked.status === "submitted" || tracked.status === "open",
-    )
-  ) {
-    flatten.reason = "Waiting for outstanding order submissions to reconcile";
-  } else if (
-    context.balanceRefreshPending ||
-    !flattenStreamReady(context) ||
-    inventory?.epoch !== flatten.epoch ||
-    STATE.ownOrders.epoch !== flatten.epoch ||
-    orderSequence == null ||
-    inventory.seqId < orderSequence
-  ) {
+  const blocker = ordersCancelled
+    ? flattenReconciliationBlocker(flatten.epoch)
+    : "Waiting for resting orders to clear";
+  if (blocker) {
+    flatten.reason = blocker;
+  } else if (context.balanceRefreshPending || !flattenStreamReady(context)) {
     flatten.reason = "Waiting for a position snapshot that covers the order updates";
   } else {
     flatten.phase = "closing";
@@ -319,7 +307,7 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   const { queue, localBook, wallet } = context;
   const flatten = STATE.flatten;
   const nextTradingAction = flatten
-    ? flatten.phase === "draining"
+    ? flatten.phase === "draining" || flatten.phase === "closing"
       ? flatten.nextAttemptAt
       : Infinity
     : CFG.IS_TAKER
@@ -505,8 +493,17 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
     bookReady && !localBook.needsResync && !localBook.closed && STATE.book?.epoch === STATE.epoch;
   const currentFlatten = STATE.flatten;
   if (currentFlatten) {
-    if (currentFlatten.phase === "draining" && nowMs() >= currentFlatten.nextAttemptAt) {
-      await drainFlattenOrders(context, currentFlatten);
+    if (nowMs() >= currentFlatten.nextAttemptAt) {
+      if (
+        currentFlatten.phase === "closing" &&
+        (!flattenStreamReady(context) || context.balanceRefreshPending)
+      ) {
+        currentFlatten.phase = "draining";
+      }
+      if (currentFlatten.phase === "draining") await drainFlattenOrders(context, currentFlatten);
+      else if (currentFlatten.phase === "closing") {
+        await runFlattenClose(wallet, currentFlatten, context.privateStream, context.signal);
+      }
     }
     return;
   }
