@@ -130,6 +130,7 @@ import { createPredictTopOfBookFeed } from "@gammaswap/v2-tradingbot";
 const externalQuoteFilter = {
   feed: createPredictTopOfBookFeed({
     apiKey: predictApiKey,
+    websocket: true,
     pollMs: 1_000,
     resolveMarket: ({ assetId, epoch, expiration }) =>
       assetId === matchedAssetId && epoch === matchedEpoch && expiration === matchedExpiration
@@ -141,10 +142,13 @@ const externalQuoteFilter = {
 };
 ```
 
-Pass `externalQuoteFilter` alongside the other bot options. The adapter polls
-both market metadata and the quote endpoint, converts YES prices to NO when
-requested, and reports unavailable on an unsuccessful poll. Choose `pollMs`
-and `staleAfterMs` for your API budget and expected request latency. [Predict.fun rate limits](https://dev.predict.fun/resources/rate-limits)
+Pass `externalQuoteFilter` alongside the other bot options. With `websocket: true`,
+the adapter streams best prices and uses REST to verify market status and quiet
+books. A disconnect clears the quote until the adapter reconnects and verifies
+the market again. The adapter uses REST polling by default. Both modes convert
+YES prices to NO when requested and report unavailable on an unsuccessful poll.
+Choose `pollMs` and `staleAfterMs` for your API budget and expected latency.
+[Predict.fun rate limits](https://dev.predict.fun/resources/rate-limits)
 
 ## Control a repository-run bot
 

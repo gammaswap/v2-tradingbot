@@ -1,4 +1,5 @@
 import type { ExternalTopOfBook, QuoteMarket, TopOfBookFeed } from "./topOfBook.js";
+import { startPredictQuoteSocket } from "./predictQuoteSocket.js";
 
 const API_ROOT = "https://api.predict.fun/v1/markets";
 const PRICE_SCALE = 1_000_000;
@@ -15,6 +16,8 @@ export type PredictMarket = { marketId: number; outcome: "yes" | "no" };
 export type PredictFeedOptions = {
   apiKey: string;
   pollMs: number;
+  /** Stream best prices over WebSocket and use pollMs for REST verification. */
+  websocket?: boolean;
   requestTimeoutMs?: number;
   /** Return a market only for an equivalent GammaSwap contract and epoch. */
   resolveMarket: (market: QuoteMarket) => PredictMarket | undefined;
@@ -58,16 +61,34 @@ async function readPredictData(url: string, apiKey: string, signal: AbortSignal)
 
 function decodePrice(level: unknown): number | null {
   if (level === undefined || level === null) return null;
-  if (
-    !isRecord(level) ||
-    typeof level.price !== "number" ||
-    !Number.isFinite(level.price) ||
-    level.price < 0 ||
-    level.price > 1
-  ) {
+  const price: unknown = Array.isArray(level)
+    ? level[0]
+    : isRecord(level)
+      ? level.price
+      : undefined;
+  if (typeof price !== "number" || !Number.isFinite(price) || price < 0 || price > 1) {
     throw new Error("Invalid Predict.fun quote price");
   }
-  return Math.round(level.price * PRICE_SCALE);
+  return Math.round(price * PRICE_SCALE);
+}
+
+function normalizeQuote(
+  market: PredictMarket,
+  data: unknown,
+  verifiedAtMs: number,
+): ExternalTopOfBook {
+  if (!isRecord(data) || data.marketId !== market.marketId)
+    throw new Error("Unexpected Predict.fun quote market ID");
+  const bid = decodePrice(data.bestBid);
+  const ask = decodePrice(data.bestAsk);
+  if (bid !== null && ask !== null && bid > ask) throw new Error("Crossed Predict.fun quote");
+  return market.outcome === "yes"
+    ? { bestBid: bid, bestAsk: ask, verifiedAtMs }
+    : {
+        bestBid: ask === null ? null : PRICE_SCALE - ask,
+        bestAsk: bid === null ? null : PRICE_SCALE - bid,
+        verifiedAtMs,
+      };
 }
 
 async function readQuote(
@@ -88,23 +109,15 @@ async function readQuote(
 
   // Use the time of the read request so network latency counts toward snapshot age.
   const verifiedAtMs = Date.now();
-  const quote = await readPredictData(`${url}/quote`, apiKey, signal);
-  if (quote.marketId !== market.marketId) throw new Error("Unexpected Predict.fun quote market ID");
-  const bid = decodePrice(quote.bestBid);
-  const ask = decodePrice(quote.bestAsk);
-  if (bid !== null && ask !== null && bid > ask) throw new Error("Crossed Predict.fun quote");
-
-  return market.outcome === "yes"
-    ? { bestBid: bid, bestAsk: ask, verifiedAtMs }
-    : {
-        bestBid: ask === null ? null : PRICE_SCALE - ask,
-        bestAsk: bid === null ? null : PRICE_SCALE - bid,
-        verifiedAtMs,
-      };
+  return normalizeQuote(
+    market,
+    await readPredictData(`${url}/quote`, apiKey, signal),
+    verifiedAtMs,
+  );
 }
 
 export function createPredictTopOfBookFeed(options: PredictFeedOptions): TopOfBookFeed {
-  const { apiKey, pollMs, requestTimeoutMs = 5_000, resolveMarket } = options;
+  const { apiKey, pollMs, requestTimeoutMs = 5_000, resolveMarket, websocket = false } = options;
   if (!apiKey.trim()) throw new Error("Predict.fun API key is required");
   for (const [name, value] of Object.entries({ pollMs, requestTimeoutMs })) {
     if (!Number.isInteger(value) || value < 1 || value > MAX_TIMER_MS) {
@@ -130,6 +143,13 @@ export function createPredictTopOfBookFeed(options: PredictFeedOptions): TopOfBo
 
       let timer: ReturnType<typeof setTimeout> | undefined;
       let request: AbortController | undefined;
+      let connected = !websocket;
+      let generation = 0;
+      let statusRevision = 0;
+      const blockedStatus = new Set<"status" | "tradingStatus">();
+      let streamQuote: ExternalTopOfBook | undefined;
+      let verified = false;
+      let retryAfter = 0;
       signal.addEventListener(
         "abort",
         () => {
@@ -139,8 +159,17 @@ export function createPredictTopOfBookFeed(options: PredictFeedOptions): TopOfBo
         { once: true },
       );
 
+      const schedulePoll = (delay: number): void => {
+        if (!connected || request || signal.aborted) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => void poll(), Math.max(delay, retryAfter - Date.now()));
+      };
+
       const poll = async (): Promise<void> => {
-        if (signal.aborted) return;
+        if (signal.aborted || !connected) return;
+        const startedGeneration = generation;
+        const startedStatus = statusRevision;
+        const startedQuote = streamQuote;
         request = new AbortController();
         const timeout = setTimeout(() => request?.abort(), requestTimeoutMs);
         let quote: ExternalTopOfBook | null = null;
@@ -148,17 +177,70 @@ export function createPredictTopOfBookFeed(options: PredictFeedOptions): TopOfBo
         try {
           quote = await readQuote(market, apiKey, request.signal);
         } catch (error) {
-          if (error instanceof PredictRateLimit) delay = Math.max(delay, error.waitMs);
+          if (error instanceof PredictRateLimit) {
+            retryAfter = Date.now() + error.waitMs;
+            delay = Math.max(delay, error.waitMs);
+          }
         } finally {
           clearTimeout(timeout);
           request = undefined;
         }
         if (signal.aborted) return;
-        publish(quote);
-        if (!signal.aborted) timer = setTimeout(() => void poll(), delay);
+        if (generation !== startedGeneration) {
+          schedulePoll(0);
+          return;
+        }
+        if (startedStatus === statusRevision) {
+          verified = quote !== null && blockedStatus.size === 0;
+          // A REST request that overlapped a stream update must not overwrite it.
+          publish(
+            verified ? (streamQuote !== startedQuote ? (streamQuote ?? quote) : quote) : null,
+          );
+        }
+        schedulePoll(delay);
       };
 
-      void poll();
+      if (!websocket) {
+        void poll();
+        return;
+      }
+
+      startPredictQuoteSocket(market.marketId, apiKey, signal, {
+        ready() {
+          connected = true;
+          schedulePoll(0);
+        },
+        unavailable() {
+          connected = false;
+          generation++;
+          verified = false;
+          streamQuote = undefined;
+          blockedStatus.clear();
+          clearTimeout(timer);
+          request?.abort();
+          publish(null);
+        },
+        quote(data) {
+          streamQuote = normalizeQuote(market, data, Date.now());
+          if (verified) publish(streamQuote);
+        },
+        status(data, field) {
+          if (
+            !isRecord(data) ||
+            data.marketId !== market.marketId ||
+            typeof data[field] !== "string"
+          ) {
+            throw new Error("Invalid Predict.fun market status update");
+          }
+          const open =
+            field === "status" ? OPEN_MARKET_STATUSES.has(data[field]) : data[field] === "OPEN";
+          if (open) blockedStatus.delete(field);
+          else blockedStatus.add(field);
+          statusRevision++;
+          verified = false;
+          publish(null);
+        },
+      });
     },
   };
 }
