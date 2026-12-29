@@ -1,5 +1,8 @@
 import { createPredictTopOfBookFeed, type PredictMarket } from "../predictTopOfBook.js";
 import type { ExternalQuoteFilter } from "../topOfBook.js";
+import { Logger } from "../utils/logger.js";
+
+const logger = new Logger("predictQuoteFilter");
 
 function readFlag(env: NodeJS.ProcessEnv, name: string): boolean {
   const value = env[name] ?? "false";
@@ -75,8 +78,14 @@ export function createPredictQuoteFilterFromEnv(
       websocket: readFlag(env, "PREDICT_WEBSOCKET"),
       pollMs: readInt(env, "PREDICT_POLL_MS", 1_000, 1),
       requestTimeoutMs: readInt(env, "PREDICT_REQUEST_TIMEOUT_MS", 2_000, 1),
-      resolveMarket: (target) =>
-        target.assetId === mappedAssetId ? markets.get(target.expiration.toString()) : undefined,
+      resolveMarket(target) {
+        const expiration = target.expiration.toString();
+        const market = target.assetId === mappedAssetId ? markets.get(expiration) : undefined;
+        const round = { assetId: target.assetId, epoch: target.epoch.toString(), expiration };
+        if (market) logger.info("selected Predict.fun market", { ...round, ...market });
+        else logger.warn("no Predict.fun market mapping for GammaSwap round", round);
+        return market;
+      },
     }),
   };
 }

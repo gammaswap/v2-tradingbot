@@ -73,12 +73,30 @@ describe("Predict.fun maker quote filter", () => {
     );
     const { resolveMarket } = createFeed.mock.calls[0][0];
     const target = { assetId: "1", epoch: 456n, expiration: 1_800_000_000n };
+    const { Logger } = await import("../src/utils/logger.js");
+    const info = vi.spyOn(Logger.prototype, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
     expect(resolveMarket(target)).toEqual({ marketId: 789, outcome: "yes" });
+    expect(info).toHaveBeenCalledExactlyOnceWith("selected Predict.fun market", {
+      assetId: "1",
+      epoch: "456",
+      expiration: "1800000000",
+      marketId: 789,
+      outcome: "yes",
+    });
     expect(resolveMarket({ ...target, epoch: 457n, expiration: 1_800_000_300n })).toEqual({
       marketId: 790,
       outcome: "no",
     });
     expect(resolveMarket({ ...target, expiration: 1_800_000_600n })).toBeUndefined();
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      "no Predict.fun market mapping for GammaSwap round",
+      {
+        assetId: "1",
+        epoch: "456",
+        expiration: "1800000600",
+      },
+    );
     expect(resolveMarket({ ...target, assetId: "2" })).toBeUndefined();
   });
 

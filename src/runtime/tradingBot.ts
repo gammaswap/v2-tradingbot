@@ -1,5 +1,5 @@
 import { applyBalanceSnapshot } from "./accountBalance.js";
-import type { ExternalQuoteFilter } from "../topOfBook.js";
+import type { ExternalQuoteFilter, ExternalTopOfBook } from "../topOfBook.js";
 import { Wallet, ZeroAddress, isAddress } from "ethers";
 import {
   DEFAULT_CFG,
@@ -19,6 +19,7 @@ import {
 import { initializePeriodLength, startFlatten, type FlattenOptions } from "./state.js";
 import { applyPositionSnapshot } from "./inventory.js";
 import { RuntimeEventQueue } from "./events.js";
+import { getExternalQuoteBounds, type ExternalQuoteBounds } from "./externalQuoteBounds.js";
 import { SharpMoveProtection } from "./sharpMove.js";
 import { startOracleFeed, type OracleFeed } from "./oracle.js";
 import { startOrderBookFeed, type OrderBookFeed } from "./orderbook.js";
@@ -174,6 +175,10 @@ export type TradingBotStatus = {
     bidSize: number;
     askSize: number;
   } | null;
+  externalQuote?: {
+    snapshot: ExternalTopOfBook | null;
+    bounds: ExternalQuoteBounds;
+  };
   accountBalance: number;
   inventory: number;
   oracleConnected: boolean;
@@ -543,7 +548,11 @@ export class TradingBot {
   }
 
   getStatus(): TradingBotStatus {
-    const { config, state } = this.context;
+    const { config, state, externalQuoteFilter } = this.context;
+    const snapshot = state.externalTopOfBook;
+    const bounds = config.IS_TAKER
+      ? undefined
+      : getExternalQuoteBounds(externalQuoteFilter, snapshot, Date.now());
     return {
       running: this.running,
       assetId: config.ASSET_ID,
@@ -568,6 +577,7 @@ export class TradingBot {
       bookUpdatedAtMs: state.bookUpdatedAtMs,
       pendingOrders: state.pending.size,
       quoteModel: state.quoteModel,
+      ...(bounds && { externalQuote: { snapshot: snapshot ? { ...snapshot } : null, bounds } }),
       accountBalance: state.accountBalance,
       inventory: state.invBase,
       oracleConnected: state.oracle.connected,

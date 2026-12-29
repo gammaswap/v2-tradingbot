@@ -127,6 +127,11 @@ your `PREDICT_API_KEY`, and map the GammaSwap expiration times in Unix seconds
 to matching Predict.fun market IDs and outcomes in `PREDICT_MARKET_MAP`. The
 runner uses the profile's `ASSET_ID` for every entry and reads the map on startup.
 If an expiration is unmapped, the configured filter treats the feed as unavailable.
+The bot logs the selected market ID and outcome at subscription time. Run
+`pnpm bot quote --bot maker1` to see `externalQuote.snapshot` with the latest
+verification time in Unix milliseconds and `externalQuote.bounds` with the
+current bid cap and ask floor in protocol price units. A null bound means the
+filter currently suppresses that side.
 
 For an application embedding the library, use the options below.
 

@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Wallet } from "ethers";
+import { handleControlRequest } from "../src/runtime/controlServer.js";
 import { RuntimeEventQueue } from "../src/runtime/events.js";
 import {
   TradingBot,
@@ -25,6 +26,45 @@ describe("TradingBot options", () => {
   });
 
   const createBot = (weight: number) => new TradingBot(createOptions(weight));
+
+  it("reports the external snapshot and current bounds in the quote response", () => {
+    const bot = new TradingBot({
+      ...createOptions(1),
+      isTaker: false,
+      externalQuoteFilter: { feed: { start: vi.fn() }, bufferTicks: 1, staleAfterMs: 4_000 },
+    });
+    const verifiedAtMs = 1_700_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(verifiedAtMs);
+    const handlers = { getStatus: () => bot.getStatus(), setLadderNearTicks: vi.fn() };
+    const state = bot["context"].state;
+    try {
+      expect(createBot(1).getStatus()).not.toHaveProperty("externalQuote");
+      expect(bot.getStatus().externalQuote).toEqual({
+        snapshot: null,
+        bounds: { maxBid: null, minAsk: null },
+      });
+
+      state.externalTopOfBook = { bestBid: 480_500, bestAsk: 520_500, verifiedAtMs };
+      expect(handleControlRequest({ command: "quote" }, handlers)).toEqual({
+        ok: true,
+        data: {
+          quoteModel: null,
+          externalQuote: {
+            snapshot: state.externalTopOfBook,
+            bounds: { maxBid: 479_000, minAsk: 522_000 },
+          },
+        },
+      });
+
+      clock.mockReturnValue(verifiedAtMs + 4_000);
+      expect(bot.getStatus().externalQuote).toEqual({
+        snapshot: state.externalTopOfBook,
+        bounds: { maxBid: null, minAsk: null },
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it("starts flatten mode within the bot's price bounds and resumes only after reconciliation", () => {
     const bot = new TradingBot({
