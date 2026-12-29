@@ -120,6 +120,16 @@ connections per bot; websocket multiplexing can be added separately later.
 
 ## Constrain maker quotes with Predict.fun
 
+For the standalone runner, copy the `PREDICT_*` section from the
+[maker env template](examples/env/.env.maker.example) into the profile's env
+file, such as `.env.maker1`. Set `PREDICT_QUOTE_FILTER_ENABLED=true`, supply
+your `PREDICT_API_KEY`, and map the GammaSwap expiration times in Unix seconds
+to matching Predict.fun market IDs and outcomes in `PREDICT_MARKET_MAP`. The
+runner uses the profile's `ASSET_ID` for every entry and reads the map on startup.
+If an expiration is unmapped, the configured filter treats the feed as unavailable.
+
+For an application embedding the library, use the options below.
+
 Pass a `createPredictTopOfBookFeed()` instance to `TradingBotOptions.externalQuoteFilter`.
 Map each GammaSwap asset and epoch to the Predict.fun market and outcome that
 share its expiration and settlement rules. An unmapped epoch has no external quote.

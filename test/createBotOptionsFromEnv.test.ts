@@ -15,11 +15,97 @@ beforeEach(() => {
   vi.stubEnv("SETTLEMENT_TOKEN", "0x3333333333333333333333333333333333333333");
   vi.stubEnv("ORACLE_NOTIFY_MIN_CHANGE_TICKS", undefined);
   vi.stubEnv("ORACLE_NOTIFY_INTERVAL_MS", undefined);
+  vi.stubEnv("PREDICT_QUOTE_FILTER_ENABLED", undefined);
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.resetModules();
+});
+
+describe("Predict.fun maker quote filter", () => {
+  const marketMap = JSON.stringify([
+    { expiration: "1800000000", marketId: 789, outcome: "yes" },
+    { expiration: "1800000300", marketId: 790, outcome: "no" },
+  ]);
+
+  function enableFilter() {
+    vi.stubEnv("IS_TAKER", "false");
+    vi.stubEnv("PREDICT_QUOTE_FILTER_ENABLED", "true");
+    vi.stubEnv("PREDICT_API_KEY", "example-key");
+    vi.stubEnv("PREDICT_MARKET_MAP", marketMap);
+    vi.stubEnv("PREDICT_WEBSOCKET", "true");
+    vi.stubEnv("PREDICT_BUFFER_TICKS", "2");
+    vi.stubEnv("PREDICT_POLL_MS", "1500");
+    vi.stubEnv("PREDICT_STALE_AFTER_MS", "4500");
+    vi.stubEnv("PREDICT_REQUEST_TIMEOUT_MS", "2500");
+  }
+
+  it.each([undefined, "false"])("leaves the filter unset when enabled is %s", async (enabled) => {
+    vi.stubEnv("PREDICT_QUOTE_FILTER_ENABLED", enabled);
+    vi.stubEnv("PREDICT_MARKET_MAP", "invalid JSON");
+    const { createBotOptionsFromEnvironment } =
+      await import("../src/app/createBotOptionsFromEnv.js");
+    expect(createBotOptionsFromEnvironment().externalQuoteFilter).toBeUndefined();
+  });
+
+  it("injects the configured feed and resolves matching expirations for this asset", async () => {
+    enableFilter();
+    const adapter = await import("../src/predictTopOfBook.js");
+    const feed = { start: vi.fn() };
+    const createFeed = vi.spyOn(adapter, "createPredictTopOfBookFeed").mockReturnValue(feed);
+    const { createBotOptionsFromEnvironment } =
+      await import("../src/app/createBotOptionsFromEnv.js");
+
+    expect(createBotOptionsFromEnvironment().externalQuoteFilter).toEqual({
+      feed,
+      bufferTicks: 2,
+      staleAfterMs: 4_500,
+    });
+    expect(createFeed).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        apiKey: "example-key",
+        websocket: true,
+        pollMs: 1_500,
+        requestTimeoutMs: 2_500,
+      }),
+    );
+    const { resolveMarket } = createFeed.mock.calls[0][0];
+    const target = { assetId: "1", epoch: 456n, expiration: 1_800_000_000n };
+    expect(resolveMarket(target)).toEqual({ marketId: 789, outcome: "yes" });
+    expect(resolveMarket({ ...target, epoch: 457n, expiration: 1_800_000_300n })).toEqual({
+      marketId: 790,
+      outcome: "no",
+    });
+    expect(resolveMarket({ ...target, expiration: 1_800_000_600n })).toBeUndefined();
+    expect(resolveMarket({ ...target, assetId: "2" })).toBeUndefined();
+  });
+
+  it.each([
+    ["PREDICT_API_KEY", "", "PREDICT_API_KEY is required"],
+    ["PREDICT_MARKET_MAP", "bad json", "must be valid JSON"],
+    ["PREDICT_MARKET_MAP", "[]", "must contain at least one entry"],
+    [
+      "PREDICT_MARKET_MAP",
+      '[{"expiration":"1800000000","marketId":789,"outcome":"other"}]',
+      "Invalid PREDICT_MARKET_MAP entry",
+    ],
+    [
+      "PREDICT_MARKET_MAP",
+      JSON.stringify([...JSON.parse(marketMap), ...JSON.parse(marketMap)]),
+      "Duplicate Predict.fun mapping",
+    ],
+    ["PREDICT_POLL_MS", "0", "PREDICT_POLL_MS must be an integer"],
+    ["PREDICT_WEBSOCKET", "yes", "PREDICT_WEBSOCKET must be true or false"],
+    ["IS_TAKER", "true", "requires a maker profile"],
+  ])("rejects invalid %s at startup", async (name, value, error) => {
+    enableFilter();
+    vi.stubEnv(name, value);
+    const { createBotOptionsFromEnvironment } =
+      await import("../src/app/createBotOptionsFromEnv.js");
+    expect(() => createBotOptionsFromEnvironment()).toThrow(error);
+  });
 });
 
 it("forwards an explicit flatten pause marker path", async () => {
