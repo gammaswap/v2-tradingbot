@@ -43,6 +43,8 @@ vi.mock("@gammaswap/v2-exchange-sdk", async (importOriginal) => ({
 
 const { startOracleFeed } = await import("../src/runtime/oracle.js");
 const { runCoordinatorStep } = await import("../src/runtime/coordinator.js");
+const { ExternalTopOfBookSubscription } = await import("../src/runtime/externalTopOfBook.js");
+const { createPredictQuoteFilterFromEnv } = await import("../src/app/predictQuoteFilterFromEnv.js");
 const { SharpMoveProtection } = await import("../src/runtime/sharpMove.js");
 const { runMarketDataLoop } = await import("../src/runtime/marketData.js");
 const { STATE, startFlatten } = await import("../src/runtime/state.js");
@@ -968,6 +970,84 @@ describe("active quote batches", () => {
       );
     },
   );
+
+  it("uses the env-configured Predict.fun quote and stops posting after an unmapped rollover", async () => {
+    const { state, config } = botContext;
+    Object.assign(config, {
+      LADDER_PRICE_MODEL: 2,
+      LOGIT_HALF_SPREAD: 0.05,
+      LEVEL_SPACING_NEAR: 2_000,
+    });
+    const filter = createPredictQuoteFilterFromEnv(
+      {
+        PREDICT_QUOTE_FILTER_ENABLED: "true",
+        PREDICT_API_KEY: "example-key",
+        PREDICT_MARKET_MAP: JSON.stringify([
+          { expiration: state.asset!.expiration.toString(), marketId: 789, outcome: "yes" },
+        ]),
+      },
+      config.ASSET_ID,
+      config.IS_TAKER,
+    )!;
+    botContext.externalQuoteFilter = filter;
+
+    const marketUrl = "https://api.predict.fun/v1/markets/789";
+    const fetchQuote = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (url === marketUrl) {
+        return Response.json({
+          success: true,
+          data: { id: 789, status: "REGISTERED", tradingStatus: "OPEN" },
+        });
+      }
+      if (url === `${marketUrl}/quote`) {
+        return Response.json({
+          success: true,
+          data: { marketId: 789, bestBid: [0.4805, 10], bestAsk: [0.5205, 10] },
+        });
+      }
+      throw new Error(`Unexpected Predict.fun request: ${String(url)}`);
+    });
+
+    const coordinator = flattenCoordinatorContext();
+    const subscription = new ExternalTopOfBookSubscription(filter, state, coordinator.queue);
+    const context = { ...coordinator, nextQuote: 0, externalTopOfBook: subscription };
+    const step = async () => {
+      const task = runWithBotContext(botContext, () => runCoordinatorStep(context));
+      await vi.advanceTimersByTimeAsync(0);
+      await task;
+    };
+
+    try {
+      await step();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(state.externalTopOfBook).toEqual({
+        bestBid: 480_500,
+        bestAsk: 520_500,
+        verifiedAtMs: Date.now(),
+      });
+      await step();
+      expect(apiSendOrder.mock.calls.map(([, order]) => order.price).sort((a, b) => a - b)).toEqual(
+        [479_000, 522_000],
+      );
+
+      // Install the market and book for the next epoch as the rollover would.
+      state.asset = asset(5n, { expiration: 1_700_001_800n });
+      state.epoch = 5n;
+      state.book = { ...state.book!, epoch: 5n };
+      installBookSnapshot(context.localBook, state.book);
+      setFairValue(500_000);
+      apiSendOrder.mockClear();
+      context.nextQuote = 0;
+
+      await step();
+      expect(state.externalTopOfBook).toBeNull();
+      expect(apiSendOrder).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fetchQuote.mock.calls.map(([url]) => url)).toEqual([marketUrl, `${marketUrl}/quote`]);
+    } finally {
+      subscription.close();
+    }
+  });
 
   function enableExternalBounds() {
     Object.assign(botContext.config, {

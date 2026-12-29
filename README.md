@@ -126,12 +126,25 @@ file, such as `.env.maker1`. Set `PREDICT_QUOTE_FILTER_ENABLED=true`, supply
 your `PREDICT_API_KEY`, and map the GammaSwap expiration times in Unix seconds
 to matching Predict.fun market IDs and outcomes in `PREDICT_MARKET_MAP`. The
 runner uses the profile's `ASSET_ID` for every entry and reads the map on startup.
-If an expiration is unmapped, the configured filter treats the feed as unavailable.
-The bot logs the selected market ID and outcome at subscription time. Run
-`pnpm bot quote --bot maker1` to see `externalQuote.snapshot` with the latest
-verification time in Unix milliseconds and `externalQuote.bounds` with the
-current bid cap and ask floor in protocol price units. A null bound means the
-filter currently suppresses that side.
+If an expiration is unmapped, the configured filter treats the feed as unavailable
+and suppresses both sides. Include the active round and any upcoming rounds you
+want the maker to quote before restarting it.
+
+To roll out the filter to an existing `maker1-bot` PM2 process, build and restart
+that profile, then check its quote status.
+
+```bash
+pnpm build
+pm2 restart maker1-bot
+pnpm bot quote --bot maker1
+```
+
+Check the bot log for the selected market ID and outcome. In the quote status,
+check `externalQuote.snapshot` for the external prices and verification time in
+Unix milliseconds, and `externalQuote.bounds` for the bid cap and ask floor in
+protocol price units. A null bound means the filter currently suppresses that
+side. To roll back, set `PREDICT_QUOTE_FILTER_ENABLED=false` in `.env.maker1`
+and run `pm2 restart maker1-bot` again.
 
 For an application embedding the library, use the options below.
 
