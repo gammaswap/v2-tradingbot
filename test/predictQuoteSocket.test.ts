@@ -3,7 +3,7 @@ import { createPredictTopOfBookFeed } from "../src/predictTopOfBook.js";
 
 const { sockets } = vi.hoisted(() => ({ sockets: [] as FakeSocket[] }));
 type FakeSocket = {
-  emit(event: string, data?: string): void;
+  emit(event: string, data?: Buffer): void;
   send: ReturnType<typeof vi.fn>;
   terminate: ReturnType<typeof vi.fn>;
 };
@@ -31,7 +31,7 @@ function data(value: unknown): Response {
 }
 
 function message(socket: FakeSocket, payload: object): void {
-  socket.emit("message", JSON.stringify(payload));
+  socket.emit("message", Buffer.from(JSON.stringify(payload)));
 }
 
 function acknowledge(socket: FakeSocket): void {

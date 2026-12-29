@@ -7,6 +7,10 @@ type SocketHandlers = {
   status(data: unknown, field: "status" | "tradingStatus"): void;
 };
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export function startPredictQuoteSocket(
   marketId: number,
   apiKey: string,
@@ -74,10 +78,15 @@ export function startPredictQuoteSocket(
     connection.on("message", (raw) => {
       if (socket !== connection || signal.aborted) return;
       try {
-        const message = JSON.parse(raw.toString());
-        if (message.type === "R" && acknowledgements.has(message.requestId)) {
-          if (message.success !== true) return disconnect();
-          acknowledgements.delete(message.requestId);
+        const payload = Array.isArray(raw) ? Buffer.concat(raw) : raw;
+        const bytes = payload instanceof ArrayBuffer ? Buffer.from(payload) : payload;
+        const message: unknown = JSON.parse(bytes.toString("utf8"));
+        if (!isRecord(message)) return disconnect();
+
+        const { type, requestId, success, topic, data } = message;
+        if (type === "R" && typeof requestId === "number" && acknowledgements.has(requestId)) {
+          if (success !== true) return disconnect();
+          acknowledgements.delete(requestId);
           if (acknowledgements.size === 0) {
             retryMs = 1_000;
             armWatchdog(35_000);
@@ -85,19 +94,19 @@ export function startPredictQuoteSocket(
           }
           return;
         }
-        if (message.type !== "M") return;
-        if (message.topic === "heartbeat") {
-          if (!Number.isSafeInteger(message.data)) return disconnect();
-          connection.send(JSON.stringify({ method: "heartbeat", data: message.data }));
+        if (type !== "M") return;
+        if (topic === "heartbeat") {
+          if (typeof data !== "number" || !Number.isSafeInteger(data)) return disconnect();
+          connection.send(JSON.stringify({ method: "heartbeat", data }));
           if (acknowledgements.size === 0) armWatchdog(35_000);
-        } else if (message.topic === "system" && message.data?.event === "reconnect") {
+        } else if (topic === "system" && isRecord(data) && data.event === "reconnect") {
           disconnect();
-        } else if (message.topic === topics[0]) {
-          handlers.quote(message.data);
-        } else if (message.topic === topics[1]) {
-          handlers.status(message.data, "tradingStatus");
-        } else if (message.topic === topics[2]) {
-          handlers.status(message.data, "status");
+        } else if (topic === topics[0]) {
+          handlers.quote(data);
+        } else if (topic === topics[1]) {
+          handlers.status(data, "tradingStatus");
+        } else if (topic === topics[2]) {
+          handlers.status(data, "status");
         }
       } catch {
         disconnect();
