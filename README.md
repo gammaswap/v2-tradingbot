@@ -118,6 +118,34 @@ intents, cooldowns, and websocket feeds, so multiple independent bots can run
 in the same process. The current implementation creates private websocket
 connections per bot; websocket multiplexing can be added separately later.
 
+## Constrain maker quotes with Predict.fun
+
+Pass a `createPredictTopOfBookFeed()` instance to `TradingBotOptions.externalQuoteFilter`.
+Map each GammaSwap asset and epoch to the Predict.fun market and outcome that
+share its expiration and settlement rules. An unmapped epoch has no external quote.
+
+```ts
+import { createPredictTopOfBookFeed } from "@gammaswap/v2-tradingbot";
+
+const externalQuoteFilter = {
+  feed: createPredictTopOfBookFeed({
+    apiKey: predictApiKey,
+    pollMs: 1_000,
+    resolveMarket: ({ assetId, epoch, expiration }) =>
+      assetId === matchedAssetId && epoch === matchedEpoch && expiration === matchedExpiration
+        ? { marketId: predictMarketId, outcome: "yes" }
+        : undefined,
+  }),
+  bufferTicks: 1,
+  staleAfterMs: 3_000,
+};
+```
+
+Pass `externalQuoteFilter` alongside the other bot options. The adapter polls
+both market metadata and the quote endpoint, converts YES prices to NO when
+requested, and reports unavailable on an unsuccessful poll. Choose `pollMs`
+and `staleAfterMs` for your API budget and expected request latency. [Predict.fun rate limits](https://dev.predict.fun/resources/rate-limits)
+
 ## Control a repository-run bot
 
 The executable started by `main.ts` exposes a local control socket. With PM2,
