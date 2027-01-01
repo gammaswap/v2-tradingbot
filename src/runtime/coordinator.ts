@@ -10,12 +10,15 @@ import {
 import {
   cancelQuotesForExpiredEpoch,
   cancelQuotesWhileStale,
+  flattenReconciliationBlocker,
+  reconcileOrderIntents,
   reconcileSettlingEpochs,
   recoverUnknownOrderIntents,
   refreshAccountBalance,
   refreshPrivateState,
   runAggression,
   runAssetEpochCheck,
+  runFlattenClose,
   runQuoteMaintenance,
 } from "./loops.js";
 import { RuntimeEventQueue, type RuntimeEvent } from "./events.js";
@@ -26,21 +29,39 @@ import {
   runMarketDataLoop,
   type PrivateStream,
 } from "./marketData.js";
-import { hasFreshFairValue, shouldPauseForFairValue } from "./strategy.js";
-import { canTradeCurrentAsset, isCurrentEpochExpired } from "./tradingGuards.js";
+import { hasFreshFairValue, LADDER_PRICE_MODEL, shouldPauseForFairValue } from "./strategy.js";
+import { canTradeCurrentAsset, isCurrentEpochExpired, isEpochResolved } from "./tradingGuards.js";
 import {
   closeOrderBook,
   createLocalOrderBookState,
   type LocalOrderBookState,
 } from "./orderbookReducer.js";
 import { errorMessage, jitter, nowMs } from "../utils/utils.js";
-import type { SharpMovePause } from "./state.js";
+import type { FlattenState, SharpMovePause } from "./state.js";
 import { Logger } from "../utils/logger.js";
 
 const logger = new Logger("coordinator");
 
 const EPOCH_CHECK_MS = 1_000;
 const SHARP_MOVE_VERIFICATION_RETRY_MS = 5_000;
+const FLATTEN_DRAIN_RETRY_MS = 1_000;
+
+function nextExpiryWidenQuoteAt(now: number): number {
+  const windowSeconds = CFG.QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS;
+  if (
+    windowSeconds === 0 ||
+    CFG.LADDER_PRICE_MODEL !== LADDER_PRICE_MODEL.GROWTH_SPACE ||
+    STATE.ladderNearTicksOverride !== null ||
+    !STATE.asset
+  ) {
+    return Infinity;
+  }
+
+  const expiresAt = Number(STATE.asset.expiration) * 1_000;
+  // Quote spacing uses whole seconds remaining. Wake on the next boundary.
+  const nextSecond = (Math.floor(now / 1_000) + 1) * 1_000;
+  return Math.min(expiresAt, Math.max(nextSecond, expiresAt - windowSeconds * 1_000));
+}
 
 export type CoordinatorStepContext = {
   wallet: Wallet;
@@ -161,6 +182,68 @@ async function refreshCoordinatorState(context: CoordinatorStepContext): Promise
   return baseline != null;
 }
 
+function flattenStreamReady(context: CoordinatorStepContext): boolean {
+  return (
+    !context.signal?.aborted &&
+    context.bookReady &&
+    context.assetReady &&
+    !context.localBook.needsResync &&
+    !context.localBook.closed &&
+    !context.privateStream.disconnected &&
+    context.privateStream.seqId != null &&
+    !newerEpochObserved(context.privateStream) &&
+    canTradeCurrentAsset(STATE)
+  );
+}
+
+async function drainFlattenOrders(context: CoordinatorStepContext, flatten: FlattenState) {
+  if (
+    flatten.epoch !== STATE.epoch ||
+    isCurrentEpochExpired(STATE) ||
+    isEpochResolved(STATE, flatten.epoch)
+  ) {
+    flatten.phase = "blocked";
+    flatten.reason = "The flatten epoch is no longer tradable";
+    return;
+  }
+
+  flatten.nextAttemptAt = nowMs() + FLATTEN_DRAIN_RETRY_MS;
+  if (!flattenStreamReady(context)) {
+    flatten.reason = "Waiting for the order stream to synchronize";
+    return;
+  }
+
+  for (const order of STATE.pending.values()) {
+    INTENTS.getOrCreate({
+      kind: "cancel",
+      assetId: CFG.ASSET_ID,
+      epoch: flatten.epoch,
+      slot: order.id,
+      targetOrderHash: order.id,
+    });
+  }
+  const ordersCancelled = await reconcileOrderIntents(context.wallet, context.privateStream);
+  if (STATE.flatten !== flatten || STATE.epoch !== flatten.epoch || context.signal?.aborted) return;
+
+  // A cancellation can race a fill. Read orders and inventory together after the cancel pass.
+  const refreshed = await refreshCoordinatorState(context);
+  if (STATE.flatten !== flatten || STATE.epoch !== flatten.epoch || context.signal?.aborted) return;
+
+  context.balanceRefreshPending = !refreshed || STATE.balanceTracking.requiredTxId > 0n;
+  const blocker = ordersCancelled
+    ? flattenReconciliationBlocker(flatten.epoch)
+    : "Waiting for resting orders to clear";
+  if (blocker) {
+    flatten.reason = blocker;
+  } else if (context.balanceRefreshPending || !flattenStreamReady(context)) {
+    flatten.reason = "Waiting for a position snapshot that covers the order updates";
+  } else {
+    flatten.phase = "closing";
+    flatten.nextAttemptAt = 0;
+    delete flatten.reason;
+  }
+}
+
 function verificationDeadline(context: CoordinatorStepContext): number {
   const pause = STATE.sharpMovePause;
   if (
@@ -222,7 +305,14 @@ function recoveryDeadline(context: CoordinatorStepContext): number {
 
 export async function runCoordinatorStep(context: CoordinatorStepContext): Promise<void> {
   const { queue, localBook, wallet } = context;
-  const nextTradingAction = CFG.IS_TAKER ? context.nextAggression : context.nextQuote;
+  const flatten = STATE.flatten;
+  const nextTradingAction = flatten
+    ? flatten.phase === "draining" || flatten.phase === "closing"
+      ? flatten.nextAttemptAt
+      : Infinity
+    : CFG.IS_TAKER
+      ? context.nextAggression
+      : context.nextQuote;
   const nextRefresh =
     context.privateStream.disconnected || localBook.closed ? Infinity : context.nextPrivateRefresh;
   const nextAction = Math.min(
@@ -237,6 +327,10 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
   if (context.signal?.aborted) return;
 
   const events = queue.drain();
+  if (STATE.flatten === null && events.some((event) => event.type === "flatten-changed")) {
+    context.nextQuote = 0;
+    context.nextAggression = 0;
+  }
   const actions = processEvents(localBook, events);
   context.epochRefreshRequested ||= actions.epochRefreshRequested;
   if (actions.resolved) context.nextEpochCheck = 0;
@@ -401,6 +495,23 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
 
   context.bookReady =
     bookReady && !localBook.needsResync && !localBook.closed && STATE.book?.epoch === STATE.epoch;
+  const currentFlatten = STATE.flatten;
+  if (currentFlatten) {
+    if (nowMs() >= currentFlatten.nextAttemptAt) {
+      if (
+        currentFlatten.phase === "closing" &&
+        (!flattenStreamReady(context) || context.balanceRefreshPending)
+      ) {
+        currentFlatten.phase = "draining";
+      }
+      if (currentFlatten.phase === "draining") await drainFlattenOrders(context, currentFlatten);
+      else if (currentFlatten.phase === "closing") {
+        await runFlattenClose(wallet, currentFlatten, context.privateStream, context.signal);
+      }
+    }
+    return;
+  }
+
   const tradingEnabled =
     !newerEpochObserved(context.privateStream) &&
     (CFG.IS_TAKER || STATE.sharpMovePause?.epoch !== STATE.epoch) &&
@@ -431,7 +542,12 @@ export async function runCoordinatorStep(context: CoordinatorStepContext): Promi
       await cancelQuotesWhileStale(wallet);
     }
     context.nextQuote =
-      result === "reprice" ? nowMs() : now + jitter(CFG.QUOTE_LOOP_MS, CFG.QUOTE_JITTER_MS);
+      result === "reprice"
+        ? nowMs()
+        : Math.min(
+            now + jitter(CFG.QUOTE_LOOP_MS, CFG.QUOTE_JITTER_MS),
+            nextExpiryWidenQuoteAt(now),
+          );
   }
 
   if (tradingEnabled && CFG.IS_TAKER && now >= context.nextAggression) {
@@ -475,6 +591,8 @@ function processEvents(
       settlementRefreshDue = true;
     } else if (event.type === "oracle-state-changed") {
       oracleChanged = true;
+    } else if (event.type === "quote-settings-changed" || event.type === "flatten-changed") {
+      quoteUpdateDue = true;
     } else if (
       event.type === "book-price-changed" &&
       event.assetId === book.assetId &&

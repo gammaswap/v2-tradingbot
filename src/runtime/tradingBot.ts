@@ -9,8 +9,13 @@ import {
   type AggressionModel,
 } from "../config/config.js";
 import { apiGetAsset, apiGetBalance, apiGetPosition } from "../api/api.js";
-import { cancelAllOpenOrdersOnShutdown, cleanUpAllOrders, hasPendingOrders } from "./loops.js";
-import { initializePeriodLength } from "./state.js";
+import {
+  cancelAllOpenOrdersOnShutdown,
+  cleanUpAllOrders,
+  flattenReconciliationBlocker,
+  hasPendingOrders,
+} from "./loops.js";
+import { initializePeriodLength, startFlatten, type FlattenOptions } from "./state.js";
 import { applyPositionSnapshot } from "./inventory.js";
 import { RuntimeEventQueue } from "./events.js";
 import { SharpMoveProtection } from "./sharpMove.js";
@@ -18,6 +23,7 @@ import { startOracleFeed, type OracleFeed } from "./oracle.js";
 import { startOrderBookFeed, type OrderBookFeed } from "./orderbook.js";
 import { runRuntimeCoordinator } from "./coordinator.js";
 import { clamp, isBigIntString, sleep } from "../utils/utils.js";
+import { PROTOCOL_LOT_SIZE, PROTOCOL_TICK_SIZE } from "../utils/protocolPrice.js";
 import { Logger, type LogLevel } from "../utils/logger.js";
 import {
   createBotContext,
@@ -27,6 +33,13 @@ import {
   type BotContext,
 } from "./context.js";
 import { startControlServer, type ControlServer } from "./controlServer.js";
+import { LADDER_PRICE_MODEL } from "./strategy.js";
+import {
+  clearFlattenPause,
+  defaultFlattenPausePath,
+  hasFlattenPause,
+  saveFlattenPause,
+} from "./flattenPause.js";
 
 const logger = new Logger("tradingBot");
 
@@ -51,6 +64,8 @@ export type TradingBotOptions = {
   };
   assetId: string;
   controlSocketPath?: string;
+  /** Path to the persistent flatten pause marker. Defaults to the user's state directory. */
+  flattenPausePath?: string;
   chainId: number;
   contracts: ContractAddresses;
   orderbookWsUrl?: string;
@@ -78,6 +93,10 @@ export type TradingBotOptions = {
     ladderModel?: "equidistant" | "growth-space";
     levelSpacingNear?: number;
     levelSpacingGrowth?: number;
+    expiryWidenWindowSeconds?: number;
+    expiryWidenMaxHalfSpreadTicks?: number;
+    expiryWidenFairValueBandTicks?: number;
+    expiryWidenExponent?: number;
     logitHalfSpread?: number;
     quoteSizeConcavity?: number;
   };
@@ -168,6 +187,10 @@ export type TradingBotStatus = {
  */
 export function validateTradingBotOptions(options: TradingBotOptions): string[] {
   const errors: string[] = [];
+
+  if (options.flattenPausePath !== undefined && !options.flattenPausePath.trim()) {
+    errors.push("flattenPausePath must be a non-empty path");
+  }
 
   if (!options.wallet || !isAddress(options.wallet.address)) {
     errors.push("wallet must have a valid address");
@@ -292,6 +315,10 @@ function getOptionOverrides(options: TradingBotOptions): Record<string, unknown>
     QUOTE_SIZE_CONCAVITY: options.quote?.quoteSizeConcavity,
     LEVEL_SPACING_NEAR: options.quote?.levelSpacingNear,
     LEVEL_SPACING_GROWTH: options.quote?.levelSpacingGrowth,
+    QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: options.quote?.expiryWidenWindowSeconds,
+    QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS: options.quote?.expiryWidenMaxHalfSpreadTicks,
+    QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS: options.quote?.expiryWidenFairValueBandTicks,
+    QUOTE_EXPIRY_WIDEN_EXPONENT: options.quote?.expiryWidenExponent,
     MAX_CONTRACT_EXPOSURE_PCT: options.risk?.maxContractExposurePct,
     MAX_CAPITAL_EXPOSURE_PERCENT: options.risk?.maxCapitalExposurePct,
     BASE_RESERVE_MIN: options.risk?.baseReserveMin,
@@ -331,6 +358,7 @@ export class TradingBot {
   private readonly sharpMove: SharpMoveProtection;
   private readonly context: BotContext;
   private readonly controlSocketPath?: string;
+  private readonly flattenPausePath?: string;
   private readonly abortController = new AbortController();
   private coordinatorPromise: Promise<void> | null = null;
   private shutdownPromise: Promise<void> | null = null;
@@ -352,6 +380,16 @@ export class TradingBot {
     this.wallet = options.wallet;
     this.sharpMove = new SharpMoveProtection(this.wallet);
     this.controlSocketPath = options.controlSocketPath;
+    this.flattenPausePath =
+      options.flattenPausePath ??
+      (options.controlSocketPath
+        ? defaultFlattenPausePath(
+            options.controlSocketPath,
+            options.chainId,
+            this.wallet.address,
+            BigInt(options.assetId).toString(),
+          )
+        : undefined);
     this.context = createBotContext(getOptionOverrides(options));
     this.context.state.account = this.wallet.address;
 
@@ -378,6 +416,15 @@ export class TradingBot {
     STATE.asset = asset;
     STATE.epoch = asset.epoch;
     initializePeriodLength(STATE, asset.assetId);
+    if (this.flattenPausePath && hasFlattenPause(this.flattenPausePath)) {
+      STATE.flatten = {
+        phase: "paused",
+        epoch: STATE.epoch,
+        nextAttemptAt: Infinity,
+        reason: "Restored after restart. Use flatten start to close or flatten resume to trade.",
+      };
+      logger.info("restored flatten pause", { epoch: STATE.epoch.toString() });
+    }
 
     await cleanUpAllOrders(this.wallet);
     await sleep(3_000);
@@ -417,6 +464,12 @@ export class TradingBot {
       this.controlServer = await startControlServer({
         socketPath: this.controlSocketPath,
         getStatus: () => this.getStatus(),
+        setLadderNearTicks: (nearTicks) => this.setLadderNearTicks(nearTicks, queue),
+        flatten: {
+          start: (options) => this.startFlatten(options, queue),
+          status: () => this.getFlattenStatus(),
+          resume: () => this.resumeFlatten(queue),
+        },
       });
     }
     this.running = true;
@@ -504,6 +557,78 @@ export class TradingBot {
       oracleConnected: state.oracle.connected,
       bookConnected: state.bookUpdatedAtMs > 0,
     };
+  }
+
+  private setLadderNearTicks(nearTicks: number | null, queue: RuntimeEventQueue): void {
+    const { config, state } = this.context;
+    if (!this.running || this.abortController.signal.aborted) {
+      throw new Error("the bot is not running");
+    }
+    if (config.IS_TAKER || config.LADDER_PRICE_MODEL !== LADDER_PRICE_MODEL.GROWTH_SPACE) {
+      throw new Error("ladder override requires a maker bot using LADDER_PRICE_MODEL=2");
+    }
+    if (state.ladderNearTicksOverride === nearTicks) return;
+
+    state.ladderNearTicksOverride = nearTicks;
+    state.ladderSpacingRevision += 1;
+    queue.publish({ type: "quote-settings-changed" });
+  }
+
+  private startFlatten(options: FlattenOptions, queue: RuntimeEventQueue): void {
+    if (!this.running || this.abortController.signal.aborted)
+      throw new Error("the bot is not running");
+    const { config, state } = this.context;
+    if (options.limitPrice < config.HARD_MIN_PRICE || options.limitPrice > config.HARD_MAX_PRICE) {
+      throw new Error("flatten price limit is outside the bot's configured price bounds");
+    }
+    const path = this.flattenPausePath;
+    startFlatten(state, queue, options, path ? () => saveFlattenPause(path) : undefined);
+  }
+
+  private getFlattenStatus(): Record<string, unknown> {
+    const { state } = this.context;
+    const flatten = state.flatten;
+    const limits = flatten?.phase === "paused" ? null : flatten;
+    const epoch = flatten?.epoch ?? state.epoch;
+    const position = epoch === state.epoch ? state : state.settlingEpochs.get(epoch)?.state;
+    return {
+      phase: flatten?.phase ?? "inactive",
+      epoch: epoch.toString(),
+      remainingInventory: position?.inventorySeq?.epoch === epoch ? position.invBase : null,
+      side: limits?.side ?? null,
+      limitTicks: limits ? limits.limitPrice / PROTOCOL_TICK_SIZE : null,
+      maxLots: limits ? limits.maxSize / PROTOCOL_LOT_SIZE : null,
+      reason: flatten?.reason ?? null,
+    };
+  }
+
+  private resumeFlatten(queue: RuntimeEventQueue): void {
+    if (!this.running || this.abortController.signal.aborted)
+      throw new Error("the bot is not running");
+    const { state, orderIntents } = this.context;
+    if (!state.flatten) return;
+    if (state.flatten.phase === "draining" || orderIntents.getOutstanding().length > 0) {
+      throw new Error("cannot resume while flatten orders and position are reconciling");
+    }
+    const previous = state.settlingEpochs.get(state.flatten.epoch)?.state;
+    if (
+      previous &&
+      (previous.pending.size > 0 ||
+        Array.from(previous.ownOrders.orders.values()).some(
+          (order) =>
+            order.submissionPending || order.status === "submitted" || order.status === "open",
+        ))
+    ) {
+      throw new Error("cannot resume while orders from the flatten epoch are unsettled");
+    }
+    const blocker = runWithBotContext(this.context, () =>
+      flattenReconciliationBlocker(state.epoch),
+    );
+    if (blocker) throw new Error(`cannot resume: ${blocker}`);
+
+    if (this.flattenPausePath) clearFlattenPause(this.flattenPausePath);
+    state.flatten = null;
+    queue.publish({ type: "flatten-changed" });
   }
 
   private async stopFeeds(): Promise<void> {

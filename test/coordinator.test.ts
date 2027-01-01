@@ -12,7 +12,7 @@ import {
   createLocalOrderBookState,
   installBookSnapshot,
 } from "../src/runtime/orderbookReducer.js";
-import { createInitialState } from "../src/runtime/state.js";
+import { createInitialState, startFlatten } from "../src/runtime/state.js";
 import type { Asset } from "../src/utils/types.js";
 
 const apiGetBook = vi.fn();
@@ -21,6 +21,7 @@ vi.mock("../src/api/api.js", () => ({ apiGetBook }));
 const refreshAccountBalance = vi.fn();
 const refreshPrivateState = vi.fn().mockResolvedValue(undefined);
 const runAggression = vi.fn().mockResolvedValue(undefined);
+const reconcileOrderIntents = vi.fn().mockResolvedValue(true);
 const reconcileSettlingEpochs = vi.fn();
 const recoverUnknownOrderIntents = vi.fn();
 const runAssetEpochCheck = vi.fn();
@@ -33,6 +34,7 @@ vi.mock("../src/runtime/loops.js", () => ({
   refreshAccountBalance,
   refreshPrivateState,
   runAggression,
+  reconcileOrderIntents,
   runAssetEpochCheck,
   reconcileSettlingEpochs,
   recoverUnknownOrderIntents,
@@ -96,6 +98,7 @@ beforeEach(() => {
   STATE.resolvedEpoch = null;
   STATE.expiredEpoch = null;
   STATE.aggressionBlockedEpoch = null;
+  STATE.flatten = null;
   STATE.sharpMovePause = null;
   STATE.pending.clear();
 });
@@ -522,6 +525,45 @@ describe("coordinator step", () => {
     await promise;
 
     expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+    expect(runAggression).not.toHaveBeenCalled();
+  });
+
+  it("wakes quote maintenance when ladder spacing changes", async () => {
+    const ctx = context();
+    ctx.nextQuote = Date.now() + 60_000;
+    const step = runCoordinatorStep(ctx);
+    ctx.queue.publish({ type: "quote-settings-changed" });
+    await step;
+
+    expect(runQuoteMaintenance).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "blocks normal orders while flatten mode is active (taker=%s)",
+    async (isTaker) => {
+      // @ts-ignore
+      RUNTIME_CFG.IS_TAKER = isTaker;
+      const ctx = context();
+      const step = runCoordinatorStep(ctx);
+      startFlatten(STATE, ctx.queue, { side: "sell", limitPrice: 400_000, maxSize: 1_000_000 });
+      await step;
+
+      expect(STATE.flatten).toMatchObject({ epoch: STATE.epoch, phase: "draining" });
+      expect(runQuoteMaintenance).not.toHaveBeenCalled();
+      expect(runAggression).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps normal trading paused when the flatten epoch has rolled over", async () => {
+    const ctx = context();
+    STATE.epoch = 0n;
+    startFlatten(STATE, ctx.queue, { side: "sell", limitPrice: 400_000, maxSize: 1_000_000 });
+    STATE.epoch = 1n;
+
+    await runCoordinatorStep(ctx);
+
+    expect(STATE.flatten).toMatchObject({ epoch: 0n, phase: "blocked" });
+    expect(runQuoteMaintenance).not.toHaveBeenCalled();
     expect(runAggression).not.toHaveBeenCalled();
   });
 

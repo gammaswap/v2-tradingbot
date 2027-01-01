@@ -22,6 +22,14 @@ afterEach(() => {
   vi.resetModules();
 });
 
+it("forwards an explicit flatten pause marker path", async () => {
+  vi.stubEnv("FLATTEN_PAUSE_PATH", "/var/lib/gammaswap/maker1.paused");
+  const { createBotOptionsFromEnvironment } = await import("../src/app/createBotOptionsFromEnv.js");
+  expect(createBotOptionsFromEnvironment().flattenPausePath).toBe(
+    "/var/lib/gammaswap/maker1.paused",
+  );
+});
+
 it.each([
   [undefined, 5_000],
   ["300000", 300_000],
@@ -64,6 +72,25 @@ it.each([
     expect(quote?.resumeQuietMs).toBe(expectedMs);
   },
 );
+
+it("passes expiry widening environment settings into the maker runtime", async () => {
+  vi.stubEnv("LADDER_PRICE_MODEL", "2");
+  vi.stubEnv("LEVEL_SPACING_NEAR", "25000");
+  vi.stubEnv("QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS", "45");
+  vi.stubEnv("QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS", "225");
+  vi.stubEnv("QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS", "125");
+  vi.stubEnv("QUOTE_EXPIRY_WIDEN_EXPONENT", "3");
+  const { createBotOptionsFromEnvironment } = await import("../src/app/createBotOptionsFromEnv.js");
+  const { TradingBot } = await import("../src/runtime/tradingBot.js");
+  const bot = new TradingBot(createBotOptionsFromEnvironment());
+  expect((bot as any).context.config).toMatchObject({
+    LADDER_PRICE_MODEL: 2,
+    QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS: 45,
+    QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS: 225,
+    QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS: 125,
+    QUOTE_EXPIRY_WIDEN_EXPONENT: 3,
+  });
+});
 
 describe("oracle notification environment forwarding", () => {
   it.each([

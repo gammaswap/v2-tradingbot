@@ -1,7 +1,9 @@
 import type { BalanceTracking } from "./accountBalance.js";
-import { CFG } from "../config/config.js";
+import { CFG, type Side } from "../config/config.js";
 import { decodeAssetId, getSymbolIdFromAssetId } from "../utils/assetIdUtils.js";
 import type { Asset, BookSnapshot, PendingOrder, OrderKey } from "../utils/types.js";
+import { assertProtocolPrice, assertProtocolSize } from "../utils/protocolPrice.js";
+import type { RuntimeEventQueue } from "./events.js";
 import type { OwnOrderTrackingState } from "./ownOrders.js";
 import { TreeMap } from "data-structure-typed";
 
@@ -59,8 +61,32 @@ export type SharpMovePause = {
   nextVerificationAt: number;
 };
 
+export type FlattenOptions = {
+  side: Side;
+  limitPrice: number;
+  maxSize: number;
+};
+
+export type FlattenState = FlattenOptions & {
+  epoch: bigint;
+  phase: "draining" | "closing" | "flat" | "blocked";
+  nextAttemptAt: number;
+  reason?: string;
+};
+
+export type RestoredFlattenPause = {
+  epoch: bigint;
+  phase: "paused";
+  nextAttemptAt: number;
+  reason: string;
+};
+
 export type RuntimeState = {
+  flatten: FlattenState | RestoredFlattenPause | null;
   makerQuoteReference: { epoch: bigint; price: number } | null;
+  ladderNearTicksOverride: number | null;
+  ladderSpacingRevision: number;
+  reconciledLadderSpacingRevision: number;
   staleQuoteCheck: { epoch: bigint; nextCheckAt: number } | null;
   sharpMovePause: SharpMovePause | null;
   settlingEpochs: Map<bigint, SettlingEpoch>;
@@ -152,6 +178,7 @@ export function retainUnresolvedEpoch(state: RuntimeState, streamSeq: bigint | n
 export function createInitialState(config = CFG): RuntimeState {
   return {
     ...emptyOrderState(),
+    flatten: null,
     settlingEpochs: new Map(),
     asset: null,
     periodLength: null,
@@ -174,6 +201,9 @@ export function createInitialState(config = CFG): RuntimeState {
     lastMid: config.AGGRESSION_CENTER_PRICE,
     quoteModel: null,
     makerQuoteReference: null,
+    ladderNearTicksOverride: null,
+    ladderSpacingRevision: 0,
+    reconciledLadderSpacingRevision: 0,
     staleQuoteCheck: null,
     sharpMovePause: null,
     fairValue: null,
@@ -188,6 +218,23 @@ export function createInitialState(config = CFG): RuntimeState {
     account: "",
     lastTradeTime: 0,
   };
+}
+
+export function startFlatten(
+  state: RuntimeState,
+  queue: RuntimeEventQueue,
+  options: FlattenOptions,
+  persistPause?: () => void,
+): void {
+  if (state.flatten !== null && state.flatten.phase !== "paused") {
+    throw new Error("flatten mode is already active");
+  }
+  assertProtocolPrice(options.limitPrice, "flatten price limit");
+  assertProtocolSize(options.maxSize, "flatten maximum size");
+  persistPause?.();
+
+  state.flatten = { ...options, epoch: state.epoch, phase: "draining", nextAttemptAt: 0 };
+  queue.publish({ type: "flatten-changed" });
 }
 
 export function initializePeriodLength(state: RuntimeState, assetId: bigint): void {

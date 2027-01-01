@@ -31,6 +31,7 @@ export function createBotOptionsFromEnvironment(): TradingBotOptions {
     },
     assetId: CFG.ASSET_ID,
     controlSocketPath: process.env.CONTROL_SOCKET_PATH || defaultControlSocketPath(),
+    flattenPausePath: process.env.FLATTEN_PAUSE_PATH || undefined,
     chainId: CFG.CHAIN_ID,
     contracts: {
       exchange: CFG.EXCHANGE_ADDRESS,
@@ -91,6 +92,10 @@ export function createBotOptionsFromEnvironment(): TradingBotOptions {
       ladderModel: CFG.LADDER_PRICE_MODEL === 2 ? "growth-space" : "equidistant",
       levelSpacingNear: CFG.LEVEL_SPACING_NEAR,
       levelSpacingGrowth: CFG.LEVEL_SPACING_GROWTH,
+      expiryWidenWindowSeconds: CFG.QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS,
+      expiryWidenMaxHalfSpreadTicks: CFG.QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS,
+      expiryWidenFairValueBandTicks: CFG.QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS,
+      expiryWidenExponent: CFG.QUOTE_EXPIRY_WIDEN_EXPONENT,
       logitHalfSpread: CFG.LOGIT_HALF_SPREAD,
       quoteSizeConcavity: CFG.QUOTE_SIZE_CONCAVITY,
     },

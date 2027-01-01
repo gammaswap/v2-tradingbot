@@ -1,14 +1,42 @@
 import { createServer, type Server, type Socket } from "node:net";
 import { chmodSync, existsSync, unlinkSync } from "node:fs";
 import { Logger } from "../utils/logger.js";
+import {
+  PROTOCOL_MAX_PRICE,
+  PROTOCOL_MIN_PRICE,
+  PROTOCOL_LOT_SIZE,
+  PROTOCOL_TICK_SIZE,
+  assertProtocolPrice,
+  assertProtocolSize,
+} from "../utils/protocolPrice.js";
+import type { FlattenOptions } from "./state.js";
 
 const logger = new Logger("controlServer");
 
-export type ControlCommand = "status" | "fair-value" | "health" | "quote";
+const MAX_NEAR_TICKS = Math.floor(
+  (PROTOCOL_MAX_PRICE - PROTOCOL_MIN_PRICE) / (2 * PROTOCOL_TICK_SIZE),
+);
 
-export type ControlServerOptions = {
-  socketPath: string;
+type ControlRequest = {
+  command?: string;
+  nearTicks?: unknown;
+  sellFloorTicks?: unknown;
+  buyCeilingTicks?: unknown;
+  maxLots?: unknown;
+};
+
+type ControlHandlers = {
   getStatus: () => Record<string, unknown>;
+  setLadderNearTicks: (nearTicks: number | null) => void;
+  flatten?: {
+    start: (options: FlattenOptions) => void;
+    status: () => Record<string, unknown>;
+    resume: () => void;
+  };
+};
+
+export type ControlServerOptions = ControlHandlers & {
+  socketPath: string;
 };
 
 export type ControlServer = {
@@ -23,10 +51,54 @@ function serialize(value: unknown): string {
   );
 }
 
+function parseFlattenOptions(request: ControlRequest): FlattenOptions {
+  const { sellFloorTicks, buyCeilingTicks, maxLots } = request;
+  if ((sellFloorTicks === undefined) === (buyCeilingTicks === undefined)) {
+    throw new Error("specify exactly one of sellFloorTicks or buyCeilingTicks");
+  }
+  const ticks = sellFloorTicks === undefined ? buyCeilingTicks : sellFloorTicks;
+  if (typeof ticks !== "number" || !Number.isSafeInteger(ticks) || ticks < 1) {
+    throw new Error("flatten price limit must be a positive whole number of ticks");
+  }
+  if (typeof maxLots !== "number" || !Number.isSafeInteger(maxLots) || maxLots < 1) {
+    throw new Error("maxLots must be a positive whole number");
+  }
+  const limitPrice = ticks * PROTOCOL_TICK_SIZE;
+  const maxSize = maxLots * PROTOCOL_LOT_SIZE;
+  assertProtocolPrice(limitPrice, "flatten price limit");
+  assertProtocolSize(maxSize, "flatten maximum size");
+  return { side: sellFloorTicks === undefined ? "buy" : "sell", limitPrice, maxSize };
+}
+
 function responseFor(
-  command: string,
-  getStatus: () => Record<string, unknown>,
+  request: ControlRequest,
+  { getStatus, setLadderNearTicks, flatten }: ControlHandlers,
 ): Record<string, unknown> {
+  const command = request.command ?? "status";
+  if (command === "ladder-set") {
+    const { nearTicks } = request;
+    if (
+      typeof nearTicks !== "number" ||
+      !Number.isInteger(nearTicks) ||
+      nearTicks < 1 ||
+      nearTicks > MAX_NEAR_TICKS
+    ) {
+      throw new Error(`nearTicks must be an integer between 1 and ${MAX_NEAR_TICKS}`);
+    }
+    setLadderNearTicks(nearTicks);
+    return { ladderNearTicksOverride: nearTicks };
+  }
+  if (command === "ladder-reset") {
+    setLadderNearTicks(null);
+    return { ladderNearTicksOverride: null };
+  }
+  if (command === "flatten-start" || command === "flatten-status" || command === "flatten-resume") {
+    if (!flatten) throw new Error("flatten controls are not available");
+    if (command === "flatten-start") flatten.start(parseFlattenOptions(request));
+    else if (command === "flatten-resume") flatten.resume();
+    return flatten.status();
+  }
+
   const status = getStatus();
   if (command === "status" || command === "health") return status;
   if (command === "fair-value") {
@@ -43,17 +115,17 @@ function responseFor(
 }
 
 export function handleControlRequest(
-  command: string,
-  getStatus: () => Record<string, unknown>,
+  request: ControlRequest,
+  handlers: ControlHandlers,
 ): { ok: true; data: Record<string, unknown> } | { ok: false; error: string } {
   try {
-    return { ok: true, data: responseFor(command, getStatus) };
+    return { ok: true, data: responseFor(request, handlers) };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-function handleSocket(socket: Socket, getStatus: () => Record<string, unknown>): void {
+function handleSocket(socket: Socket, handlers: ControlHandlers): void {
   let buffer = "";
   socket.setEncoding("utf8");
 
@@ -67,10 +139,8 @@ function handleSocket(socket: Socket, getStatus: () => Record<string, unknown>):
       if (!line) continue;
 
       try {
-        const request = JSON.parse(line) as { command?: string };
-        socket.write(
-          `${serialize(handleControlRequest(request.command ?? "status", getStatus))}\n`,
-        );
+        const request = JSON.parse(line) as ControlRequest;
+        socket.write(`${serialize(handleControlRequest(request, handlers))}\n`);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         socket.write(`${serialize({ ok: false, error: message })}\n`);
@@ -82,7 +152,7 @@ function handleSocket(socket: Socket, getStatus: () => Record<string, unknown>):
 export async function startControlServer(options: ControlServerOptions): Promise<ControlServer> {
   if (existsSync(options.socketPath)) unlinkSync(options.socketPath);
 
-  const server: Server = createServer((socket) => handleSocket(socket, options.getStatus));
+  const server: Server = createServer((socket) => handleSocket(socket, options));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(options.socketPath, () => {

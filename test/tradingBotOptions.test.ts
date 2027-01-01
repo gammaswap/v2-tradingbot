@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Wallet } from "ethers";
+import { RuntimeEventQueue } from "../src/runtime/events.js";
 import {
   TradingBot,
   validateTradingBotOptions,
@@ -24,6 +25,69 @@ describe("TradingBot options", () => {
   });
 
   const createBot = (weight: number) => new TradingBot(createOptions(weight));
+
+  it("starts flatten mode within the bot's price bounds and resumes only after reconciliation", () => {
+    const bot = new TradingBot({
+      ...createOptions(1),
+      hardMinPrice: 100_000,
+      hardMaxPrice: 900_000,
+    });
+    bot["running"] = true;
+    const queue = new RuntimeEventQueue();
+    const { state, orderIntents } = bot["context"];
+    state.epoch = 4n;
+    state.invBase = 2_000_000;
+    state.inventorySeq = { epoch: 4n, seqId: 1n };
+    Object.assign(state.ownOrders, { epoch: 4n, seqId: 1n });
+    const options = { side: "sell", limitPrice: 400_000, maxSize: 1_000_000 } as const;
+
+    expect(() => bot["startFlatten"]({ ...options, limitPrice: 99_000 }, queue)).toThrow(
+      "configured price bounds",
+    );
+    expect(state.flatten).toBeNull();
+    bot["startFlatten"](options, queue);
+    expect(bot["getFlattenStatus"]()).toMatchObject({
+      phase: "draining",
+      epoch: "4",
+      remainingInventory: 2_000_000,
+    });
+    expect(() => bot["resumeFlatten"](queue)).toThrow("reconciling");
+
+    state.flatten!.phase = "closing";
+    const intent = orderIntents.getOrCreate({
+      kind: "place",
+      assetId: "1",
+      epoch: 4n,
+      slot: "closing",
+      side: options.side,
+      price: options.limitPrice,
+      size: options.maxSize,
+    });
+    orderIntents.markUnknown(intent);
+    expect(() => bot["resumeFlatten"](queue)).toThrow("reconciling");
+    orderIntents.markCompleted(intent);
+
+    bot["resumeFlatten"](queue);
+    expect(bot["getFlattenStatus"]()).toMatchObject({ phase: "inactive" });
+    expect(queue.drain()).toEqual([{ type: "flatten-changed" }, { type: "flatten-changed" }]);
+  });
+
+  it.each([
+    { ladderModel: "equidistant", isTaker: false },
+    { ladderModel: "growth-space", isTaker: true },
+  ] as const)(
+    "rejects live ladder updates for $ladderModel with isTaker=$isTaker",
+    ({ ladderModel, isTaker }) => {
+      const bot = new TradingBot({ ...createOptions(1), quote: { ladderModel }, isTaker });
+      bot["running"] = true;
+      const queue = new RuntimeEventQueue();
+
+      expect(() => bot["setLadderNearTicks"](10, queue)).toThrow(
+        "requires a maker bot using LADDER_PRICE_MODEL=2",
+      );
+      expect(queue.drain()).toEqual([]);
+    },
+  );
 
   it("uses the default oracle notification threshold and interval", () => {
     const bot = createBot(1);

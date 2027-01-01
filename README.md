@@ -118,10 +118,10 @@ intents, cooldowns, and websocket feeds, so multiple independent bots can run
 in the same process. The current implementation creates private websocket
 connections per bot; websocket multiplexing can be added separately later.
 
-## Query a repository-run bot
+## Control a repository-run bot
 
-The executable started by `main.ts` exposes a read-only local control socket for
-its live status. With PM2, the socket name is derived from `BOT_NAME`, so these
+The executable started by `main.ts` exposes a local control socket. With PM2,
+the socket name is derived from `BOT_NAME`, so these
 commands query the corresponding bot:
 
 ```bash
@@ -150,6 +150,50 @@ epochs are returned as strings to preserve precision. `fair-value` returns the
 fair-value estimate, oracle information, and the best available reference
 price. These commands do not submit, cancel, or modify orders.
 
+On a maker bot using `LADDER_PRICE_MODEL=2`, set or reset near spacing while
+the bot is running.
+
+```bash
+pnpm bot ladder set --near-ticks 10 --bot maker1
+pnpm bot ladder reset --bot maker1
+```
+
+`set` accepts 1–499 whole ticks per side and prints the active override as
+`ladderNearTicksOverride`. `reset` prints `null` and restores automatic spacing,
+including expiry widening. The response confirms the setting in memory. Orders
+are updated through normal quote maintenance, and a process restart clears the
+override.
+
+### Flatten a running bot's position
+
+Use a sell floor for a long position or a buy ceiling for a short position.
+Prices are in whole ticks. One lot is one contract. These commands use the
+same bot name and socket as `status`.
+
+```bash
+pnpm bot flatten start --sell-floor-ticks "$SELL_FLOOR_TICKS" --max-lots "$MAX_CLOSE_LOTS" --bot maker1
+pnpm bot flatten start --buy-ceiling-ticks "$BUY_CEILING_TICKS" --max-lots "$MAX_CLOSE_LOTS" --bot maker1
+pnpm bot flatten status --bot maker1
+pnpm bot flatten resume --bot maker1
+```
+
+Run one `start` command. It pauses normal trading, cancels resting orders, and
+starts closing the position at the specified price limit. `--max-lots` caps
+each attempt. The bot also applies its configured order-size limits. Status
+reports the target epoch, signed remaining inventory in protocol size units,
+the phase (`inactive`, `draining`, `closing`, `flat`, `blocked`, or `paused`), and any reason the bot
+is waiting. After confirming a flat position, the bot stays paused until
+`resume`. Resuming requires reconciled orders and inventory and can re-enable
+trading with a remaining position.
+
+The bot saves a pause marker before acknowledging `start`. On restart it
+reports `paused` and reconciles orders and inventory. Send a fresh `start` with
+closing limits to continue flattening, or `resume` to clear the marker and
+return to normal trading. The bot stores the marker under
+`$XDG_STATE_HOME/gammaswap/v2-tradingbot` (default `$HOME/.local/state/gammaswap/v2-tradingbot`),
+keyed by socket name, chain, wallet, and asset. Set `FLATTEN_PAUSE_PATH` to use a
+specific persistent file, or pass `flattenPausePath` when embedding the bot.
+
 By default sockets are created under `/tmp` with this naming pattern:
 `/tmp/gammaswap-<bot-name>-bot.sock`. To use another directory, set
 `CONTROL_SOCKET_DIR` consistently in the PM2 profile and when invoking the CLI:
@@ -174,11 +218,17 @@ example:
 { "command": "status" }
 ```
 
-The socket is created with `0600` permissions. Normally, only the bot's
-operating-system user and root can connect, but any process running as that
-same user can query it. There is currently no application-level authentication.
-The supported commands are read-only: `status`, `health`, `fair-value`, and
-`quote`. They do not submit, cancel, or modify orders.
+The socket is created with `0600` permissions. Any process running as the
+bot's operating-system user, as well as root, can use it. The socket relies
+on filesystem permissions for access control.
+
+For maker bots using `LADDER_PRICE_MODEL=2`, local socket clients can send
+`{"command":"ladder-set","nearTicks":10}` to set the distance from the quote
+midpoint to the closest level on each side. `nearTicks` accepts whole numbers
+from 1 to 499. The override replaces expiry-based spacing until the process
+restarts or a client sends `{"command":"ladder-reset"}`. A successful reply
+reports `ladderNearTicksOverride` as a number or `null`. The bot then reprices
+through its normal quote maintenance flow, subject to price and trading guards.
 
 This control-socket and standalone-runner setup is currently supported on
 Linux, macOS, and other POSIX-style systems. The default `/tmp` path, shell
@@ -282,6 +332,30 @@ orders; decreasing it creates fewer. `LEVEL_SPACING_NEAR` controls the first
 growth-space distance, while `LEVEL_SPACING_GROWTH` controls how quickly later
 levels spread out. These spacing settings have no effect when using the
 equidistant model.
+
+For growth-space maker quotes, these settings widen the distance of the
+innermost target from the quote center when fresh oracle fair value is near 50%
+and expiration is close:
+
+```env
+QUOTE_EXPIRY_WIDEN_WINDOW_SECONDS=60
+QUOTE_EXPIRY_WIDEN_MAX_HALF_SPREAD_TICKS=250
+QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS=500
+QUOTE_EXPIRY_WIDEN_EXPONENT=2
+```
+
+The window defaults to 60 seconds. Set it to zero to disable widening. With
+these settings, the half-spread approaches 25¢ at 50% fair value just before
+expiry. The cap applies to the innermost target before tick rounding and price
+filters. In the widening window the bot checks spacing each second, and while
+widening is active an outward move of one tick can qualify for replacement.
+
+`QUOTE_EXPIRY_WIDEN_FAIR_VALUE_BAND_TICKS` sets the distance on each side of
+50% fair value where the taper reaches zero extra widening. Each tick is 0.1
+percentage points. A 150-tick band returns to base spacing at 35% and 65%.
+The default of 500 ticks reaches 0% and 100%, keeping about 33% of the extra
+widening at 70% fair value and about 0.02% at 99%, at any given time remaining.
+A larger band retains more widening at the same distance from 50%.
 
 The ladder range is constrained by the reference price, the usable book
 midpoint, and the protocol limits:

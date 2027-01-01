@@ -1,4 +1,4 @@
-import { type TrackedOrderIntent, type IntentOutcome } from "./orderIntent.js";
+import { FLATTEN_ORDER_SLOT, type TrackedOrderIntent, type IntentOutcome } from "./orderIntent.js";
 import { HttpResponseError } from "@gammaswap/v2-exchange-sdk";
 import {
   RUNTIME_ORDER_INTENTS as ORDER_INTENTS,
@@ -89,6 +89,16 @@ function startQuoteCooldown(intent: TrackedOrderIntent, reason: string): void {
 export function handlePlaceOrderResponse(intent: TrackedOrderIntent, response: ApiResponse): void {
   if (!ORDER_INTENTS.awaitsConfirmation(intent)) return;
   const status = response.data?.status;
+  if (
+    intent.slot === FLATTEN_ORDER_SLOT &&
+    status !== "FILLED" &&
+    status !== "CANCELLED" &&
+    status !== "REJECTED"
+  ) {
+    // An acknowledgement or partial-fill response can arrive before the final fills are visible.
+    ORDER_INTENTS.markUnknown(intent, requestHash(response));
+    return;
+  }
   const outcomes: Record<string, IntentOutcome> = {
     ACCEPTED: "order-accepted",
     FILLED: "order-filled",

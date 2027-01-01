@@ -1,5 +1,7 @@
 import { NonceManager, TimeInForce, type OrderStatusResponse } from "@gammaswap/v2-exchange-sdk";
 
+export const FLATTEN_ORDER_SLOT = "flatten-close";
+
 export type IntentStatus =
   "reserved" | "attempted" | "accepted" | "unknown" | "rejected" | "completed" | "unfulfillable";
 

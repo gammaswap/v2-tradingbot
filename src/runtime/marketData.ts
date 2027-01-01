@@ -212,7 +212,11 @@ export async function runMarketDataLoop(
     let pricesBefore: ReturnType<typeof makerBookPrices> | undefined;
 
     for (const event of input.drain()) {
-      if (event.type === "oracle-state-changed") {
+      if (
+        event.type === "oracle-state-changed" ||
+        event.type === "quote-settings-changed" ||
+        event.type === "flatten-changed"
+      ) {
         trading.publish(event);
         continue;
       }
