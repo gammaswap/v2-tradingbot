@@ -5,7 +5,8 @@ import {
   confirmedReservations,
   projectedBalance,
 } from "./accountBalance.js";
-import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE } from "./context.js";
+import { RUNTIME_CFG as CFG, RUNTIME_STATE as STATE, getBotContext } from "./context.js";
+import { getExternalQuoteBounds, permitsExternalQuote } from "./externalQuoteBounds.js";
 import {
   apiCancelOrder,
   apiCancelReplaceOrder,
@@ -37,6 +38,7 @@ import {
   shouldPauseForFairValue,
   shouldPauseForAggression,
   buildTargetLadderPrices,
+  constrainMakerLadder,
   LADDER_PRICE_MODEL,
   distributeTotalSizeAcrossLadder,
   chooseAggressionSide,
@@ -452,6 +454,52 @@ export async function cancelQuotesWhileStale(wallet: Wallet): Promise<void> {
   }
 }
 
+function currentExternalBounds(now = nowMs()) {
+  return getExternalQuoteBounds(getBotContext().externalQuoteFilter, STATE.externalTopOfBook, now);
+}
+
+function violatingExternalOrderIds(): string[] {
+  const bounds = currentExternalBounds();
+  if (!bounds) return [];
+  return Array.from(STATE.pending.values())
+    .filter(
+      (order) =>
+        order.epoch === STATE.epoch && !permitsExternalQuote(bounds, order.side, order.price),
+    )
+    .map((order) => order.id);
+}
+
+function queueQuoteCancellations(orderIds: readonly string[], epoch: bigint): Set<string> {
+  const replacingTargets = new Set(
+    ORDER_INTENTS.getOutstanding("cancel-replace").flatMap((intent) =>
+      intent.kind === "cancel-replace" && intent.epoch === epoch ? [intent.targetOrderHash] : [],
+    ),
+  );
+  for (const orderHash of orderIds) {
+    if (replacingTargets.has(orderHash)) continue;
+    ORDER_INTENTS.getOrCreate({
+      kind: "cancel",
+      assetId: CFG.ASSET_ID,
+      epoch,
+      slot: orderHash,
+      targetOrderHash: orderHash,
+    });
+  }
+  return replacingTargets;
+}
+
+export async function cancelViolatingExternalQuotes(
+  wallet: Wallet,
+  stream?: PrivateStream,
+): Promise<void> {
+  if (CFG.IS_TAKER || !canTradeCurrentAsset(STATE)) return;
+  const violations = violatingExternalOrderIds();
+  if (violations.length === 0) return;
+  queueQuoteCancellations(violations, STATE.epoch);
+  // A disconnected private stream cannot confirm cancellations. Use the existing REST view.
+  await reconcileOrderIntents(wallet, streamReady(stream) ? stream : undefined);
+}
+
 function calculateMakerQuotePrices(book: BookSnapshot) {
   const ownOrderIds = new Set(STATE.pending.keys());
   const bookMid = midPrice(book, ownOrderIds);
@@ -479,7 +527,7 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
       );
     }
   }
-  const calculatedTargets = buildTargetLadderPrices(
+  const targets = buildTargetLadderPrices(
     book,
     refPrice,
     calculatedBidAsk.bid,
@@ -488,6 +536,8 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
     ownOrderIds,
     nearSpacing,
   );
+  const externalBounds = currentExternalBounds(timestampMs);
+  const calculatedTargets = constrainMakerLadder(targets, book, externalBounds);
 
   return {
     bookMid,
@@ -497,6 +547,7 @@ function calculateMakerQuotePrices(book: BookSnapshot) {
     calculatedBidAsk,
     calculatedMid,
     calculatedTargets,
+    externalBounds,
     repriceOutward: nearSpacing > CFG.LEVEL_SPACING_NEAR,
   };
 }
@@ -550,6 +601,12 @@ class LocalSubmissionSkipped extends Error {}
 
 function assertNormalTradingAllowed(): void {
   if (STATE.flatten !== null) throw new LocalSubmissionSkipped("flatten mode is active");
+}
+
+function assertExternalQuoteAllowed(side: PendingOrder["side"], price: number): void {
+  if (!permitsExternalQuote(currentExternalBounds(), side, price)) {
+    throw new LocalSubmissionSkipped("quote violates external top-of-book bounds");
+  }
 }
 
 function prepareFundedOrder(intent: TrackedOrderIntent, hash: string, usingLocal: boolean): void {
@@ -690,6 +747,7 @@ export async function runQuoteMaintenance(
     calculatedBidAsk,
     calculatedMid,
     calculatedTargets,
+    externalBounds,
     repriceOutward,
   } = calculateMakerQuotePrices(book);
   logger.debug(
@@ -757,6 +815,7 @@ export async function runQuoteMaintenance(
     undefined,
     repriceOutward,
     repriceTicks,
+    externalBounds,
   );
   const {
     cancelReplaces: sellCancelReplaces,
@@ -770,6 +829,7 @@ export async function runQuoteMaintenance(
     undefined,
     repriceOutward,
     repriceTicks,
+    externalBounds,
   );
 
   const ladderSpacingChanged = () => STATE.ladderSpacingRevision !== batchLadderSpacingRevision;
@@ -790,6 +850,8 @@ export async function runQuoteMaintenance(
     if (ladderSpacingChanged() || STATE.invBase !== batchInventory) return "reprice";
     const latest = calculateMakerQuotePrices(currentBook);
     if (
+      externalBounds?.maxBid !== latest.externalBounds?.maxBid ||
+      externalBounds?.minAsk !== latest.externalBounds?.minAsk ||
       quotePricesMoved(
         targetBidPrices,
         latest.calculatedTargets.bids,
@@ -886,6 +948,7 @@ export async function runQuoteMaintenance(
         },
         (replacementHash, requestHash) => {
           assertNormalTradingAllowed();
+          assertExternalQuoteAllowed(instr.side, instr.price);
           if (ladderSpacingChanged()) throw new LocalSubmissionSkipped("ladder spacing changed");
           prepareFundedOrder(intent, replacementHash, usingLocal);
           intent.requestHash = requestHash;
@@ -917,24 +980,9 @@ export async function runQuoteMaintenance(
   const afterReplacements = checkBatch();
   if (afterReplacements !== "current") return afterReplacements;
 
-  const cancels = buyCancels.concat(sellCancels);
-  const replacingTargets = new Set(
-    ORDER_INTENTS.getOutstanding("cancel-replace").flatMap((intent) =>
-      intent.kind === "cancel-replace" && intent.epoch === batchEpoch
-        ? [intent.targetOrderHash]
-        : [],
-    ),
-  );
-  for (const orderHash of cancels) {
-    if (replacingTargets.has(orderHash)) continue;
-    ORDER_INTENTS.getOrCreate({
-      kind: "cancel",
-      assetId: CFG.ASSET_ID,
-      epoch: STATE.epoch,
-      slot: orderHash,
-      targetOrderHash: orderHash,
-    });
-  }
+  // If replacement was skipped or rejected, retire the violating resting quote directly.
+  const cancels = [...new Set([...buyCancels, ...sellCancels, ...violatingExternalOrderIds()])];
+  const replacingTargets = queueQuoteCancellations(cancels, batchEpoch);
 
   const cancellationsReady = await reconcileOrderIntents(wallet, stream);
   const afterCancellations = checkBatch();
@@ -1014,6 +1062,7 @@ export async function runQuoteMaintenance(
         },
         (orderHash) => {
           assertNormalTradingAllowed();
+          assertExternalQuoteAllowed(intent.side, intent.price);
           if (ladderSpacingChanged()) throw new LocalSubmissionSkipped("ladder spacing changed");
           if (
             cancellationsBlocking &&

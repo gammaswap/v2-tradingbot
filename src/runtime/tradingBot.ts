@@ -1,4 +1,5 @@
 import { applyBalanceSnapshot } from "./accountBalance.js";
+import type { ExternalQuoteFilter, ExternalTopOfBook } from "../topOfBook.js";
 import { Wallet, ZeroAddress, isAddress } from "ethers";
 import {
   DEFAULT_CFG,
@@ -18,6 +19,7 @@ import {
 import { initializePeriodLength, startFlatten, type FlattenOptions } from "./state.js";
 import { applyPositionSnapshot } from "./inventory.js";
 import { RuntimeEventQueue } from "./events.js";
+import { getExternalQuoteBounds, type ExternalQuoteBounds } from "./externalQuoteBounds.js";
 import { SharpMoveProtection } from "./sharpMove.js";
 import { startOracleFeed, type OracleFeed } from "./oracle.js";
 import { startOrderBookFeed, type OrderBookFeed } from "./orderbook.js";
@@ -64,6 +66,7 @@ export type TradingBotOptions = {
   };
   assetId: string;
   controlSocketPath?: string;
+  externalQuoteFilter?: ExternalQuoteFilter;
   /** Path to the persistent flatten pause marker. Defaults to the user's state directory. */
   flattenPausePath?: string;
   chainId: number;
@@ -172,6 +175,10 @@ export type TradingBotStatus = {
     bidSize: number;
     askSize: number;
   } | null;
+  externalQuote?: {
+    snapshot: ExternalTopOfBook | null;
+    bounds: ExternalQuoteBounds;
+  };
   accountBalance: number;
   inventory: number;
   oracleConnected: boolean;
@@ -187,6 +194,19 @@ export type TradingBotStatus = {
  */
 export function validateTradingBotOptions(options: TradingBotOptions): string[] {
   const errors: string[] = [];
+
+  const filter = options.externalQuoteFilter;
+  if (filter !== undefined) {
+    if (typeof filter?.feed?.start !== "function") {
+      errors.push("externalQuoteFilter.feed must provide a start method");
+    }
+    if (!Number.isSafeInteger(filter?.bufferTicks) || filter.bufferTicks < 0) {
+      errors.push("externalQuoteFilter.bufferTicks must be a non-negative safe integer");
+    }
+    if (!Number.isSafeInteger(filter?.staleAfterMs) || filter.staleAfterMs < 1) {
+      errors.push("externalQuoteFilter.staleAfterMs must be a positive safe integer");
+    }
+  }
 
   if (options.flattenPausePath !== undefined && !options.flattenPausePath.trim()) {
     errors.push("flattenPausePath must be a non-empty path");
@@ -391,6 +411,7 @@ export class TradingBot {
           )
         : undefined);
     this.context = createBotContext(getOptionOverrides(options));
+    this.context.externalQuoteFilter = options.externalQuoteFilter;
     this.context.state.account = this.wallet.address;
 
     const errors = [
@@ -527,7 +548,11 @@ export class TradingBot {
   }
 
   getStatus(): TradingBotStatus {
-    const { config, state } = this.context;
+    const { config, state, externalQuoteFilter } = this.context;
+    const snapshot = state.externalTopOfBook;
+    const bounds = config.IS_TAKER
+      ? undefined
+      : getExternalQuoteBounds(externalQuoteFilter, snapshot, Date.now());
     return {
       running: this.running,
       assetId: config.ASSET_ID,
@@ -552,6 +577,7 @@ export class TradingBot {
       bookUpdatedAtMs: state.bookUpdatedAtMs,
       pendingOrders: state.pending.size,
       quoteModel: state.quoteModel,
+      ...(bounds && { externalQuote: { snapshot: snapshot ? { ...snapshot } : null, bounds } }),
       accountBalance: state.accountBalance,
       inventory: state.invBase,
       oracleConnected: state.oracle.connected,

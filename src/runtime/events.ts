@@ -10,6 +10,7 @@ export type RuntimeEvent =
   | { type: "own-order-changed"; epoch: bigint; trade: boolean }
   | { type: "oracle-state-changed" }
   | { type: "quote-settings-changed" }
+  | { type: "external-top-of-book-changed" }
   | { type: "flatten-changed" };
 
 export class RuntimeEventQueue {

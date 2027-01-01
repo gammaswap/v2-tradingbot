@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ExternalQuoteFilter } from "../topOfBook.js";
 import { CFG, DEFAULT_CFG, type Side } from "../config/config.js";
 import { createInitialState, STATE, type RuntimeState } from "./state.js";
 import { ORDER_INTENTS, OrderIntentManager } from "./orderIntent.js";
@@ -10,6 +11,7 @@ export type BotContext = {
   state: RuntimeState;
   orderIntents: OrderIntentManager;
   quoteCooldowns: QuoteCooldownManager;
+  externalQuoteFilter?: ExternalQuoteFilter;
 };
 
 const contextStorage = new AsyncLocalStorage<BotContext>();

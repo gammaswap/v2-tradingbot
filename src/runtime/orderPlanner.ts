@@ -13,6 +13,7 @@ import {
 import { roundToOrderLot } from "../utils/utils.js";
 import { protocolNotional } from "../utils/protocolMath.js";
 import { PROTOCOL_LOT_SIZE } from "../utils/protocolPrice.js";
+import { permitsExternalQuote, type ExternalQuoteBounds } from "./externalQuoteBounds.js";
 
 export type OrderPlan = {
   cancelReplaces: CancelReplaceInstruction[];
@@ -33,6 +34,7 @@ export function planOrders(
   initialCollateral = availableCollateral(),
   repriceOutward = false,
   repriceTicks?: number,
+  externalBounds?: ExternalQuoteBounds,
 ): OrderPlan {
   const isBuy = side === "buy";
   const minLength = Math.min(oldOrders.length, newPrices.length);
@@ -43,6 +45,11 @@ export function planOrders(
 
   for (let i = 0; i < minLength; i++) {
     const oldOrder = oldOrders[i];
+    const violatesExternalBounds = !permitsExternalQuote(
+      externalBounds,
+      oldOrder.side,
+      oldOrder.price,
+    );
     const price = newPrices[i];
     const requestedSize = roundToOrderLot(newSizes[i]);
     const oldMarginPrice = isBuy ? oldOrder.price : 1_000_000 - oldOrder.price;
@@ -59,7 +66,10 @@ export function planOrders(
     }
 
     if (marginChange <= 0) {
-      if (shouldCancelReplace(oldOrder, price, size, repriceOutward, repriceTicks)) {
+      if (
+        violatesExternalBounds ||
+        shouldCancelReplace(oldOrder, price, size, repriceOutward, repriceTicks)
+      ) {
         cancelReplaces.push({
           price,
           size,
@@ -90,7 +100,10 @@ export function planOrders(
     }
 
     if (permitted) {
-      if (shouldCancelReplace(oldOrder, price, replacementSize, repriceOutward, repriceTicks)) {
+      if (
+        violatesExternalBounds ||
+        shouldCancelReplace(oldOrder, price, replacementSize, repriceOutward, repriceTicks)
+      ) {
         cancelReplaces.push({
           price,
           size: replacementSize,

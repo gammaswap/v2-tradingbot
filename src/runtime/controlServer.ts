@@ -109,7 +109,10 @@ function responseFor(
     };
   }
   if (command === "quote") {
-    return { quoteModel: status.quoteModel ?? null };
+    return {
+      quoteModel: status.quoteModel ?? null,
+      ...(status.externalQuote !== undefined && { externalQuote: status.externalQuote }),
+    };
   }
   throw new Error(`unknown command: ${command}`);
 }

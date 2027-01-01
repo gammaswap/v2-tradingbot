@@ -118,6 +118,66 @@ intents, cooldowns, and websocket feeds, so multiple independent bots can run
 in the same process. The current implementation creates private websocket
 connections per bot; websocket multiplexing can be added separately later.
 
+## Constrain maker quotes with Predict.fun
+
+For the standalone runner, copy the `PREDICT_*` section from the
+[maker env template](examples/env/.env.maker.example) into the profile's env
+file, such as `.env.maker1`. Set `PREDICT_QUOTE_FILTER_ENABLED=true`, supply
+your `PREDICT_API_KEY`, and map the GammaSwap expiration times in Unix seconds
+to matching Predict.fun market IDs and outcomes in `PREDICT_MARKET_MAP`. The
+runner uses the profile's `ASSET_ID` for every entry and reads the map on startup.
+If an expiration is unmapped, the configured filter treats the feed as unavailable
+and suppresses both sides. Include the active round and any upcoming rounds you
+want the maker to quote before restarting it.
+
+To roll out the filter to an existing `maker1-bot` PM2 process, build and restart
+that profile, then check its quote status.
+
+```bash
+pnpm build
+pm2 restart maker1-bot
+pnpm bot quote --bot maker1
+```
+
+Check the bot log for the selected market ID and outcome. In the quote status,
+check `externalQuote.snapshot` for the external prices and verification time in
+Unix milliseconds, and `externalQuote.bounds` for the bid cap and ask floor in
+protocol price units. A null bound means the filter currently suppresses that
+side. To roll back, set `PREDICT_QUOTE_FILTER_ENABLED=false` in `.env.maker1`
+and run `pm2 restart maker1-bot` again.
+
+For an application embedding the library, use the options below.
+
+Pass a `createPredictTopOfBookFeed()` instance to `TradingBotOptions.externalQuoteFilter`.
+Map each GammaSwap asset and epoch to the Predict.fun market and outcome that
+share its expiration and settlement rules. An unmapped epoch has no external quote.
+
+```ts
+import { createPredictTopOfBookFeed } from "@gammaswap/v2-tradingbot";
+
+const externalQuoteFilter = {
+  feed: createPredictTopOfBookFeed({
+    apiKey: predictApiKey,
+    websocket: true,
+    pollMs: 1_000,
+    resolveMarket: ({ assetId, epoch, expiration }) =>
+      assetId === matchedAssetId && epoch === matchedEpoch && expiration === matchedExpiration
+        ? { marketId: predictMarketId, outcome: "yes" }
+        : undefined,
+  }),
+  bufferTicks: 1,
+  staleAfterMs: 3_000,
+};
+```
+
+Pass `externalQuoteFilter` alongside the other bot options. With `websocket: true`,
+the adapter streams best prices and uses REST to verify market status and quiet
+books. A disconnect clears the quote until the adapter reconnects and verifies
+the market again. The adapter uses REST polling by default. Both modes convert
+YES prices to NO when requested and report unavailable on an unsuccessful poll.
+Choose `pollMs` and `staleAfterMs` for your API budget and expected latency.
+[Predict.fun rate limits](https://dev.predict.fun/resources/rate-limits)
+
 ## Control a repository-run bot
 
 The executable started by `main.ts` exposes a local control socket. With PM2,

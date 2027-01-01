@@ -1,6 +1,7 @@
 import { type TradingBotOptions, validateTradingBotOptions } from "../index.js";
 import { CFG, validateProductionConfig } from "../config/config.js";
 import { resolveTradingWallet } from "../runtime/wallet.js";
+import { createPredictQuoteFilterFromEnv } from "./predictQuoteFilterFromEnv.js";
 
 function defaultControlSocketPath(): string {
   const botName = (process.env.BOT_NAME || "default-bot").replace(/[^a-zA-Z0-9_-]/g, "-");
@@ -19,6 +20,11 @@ export function createBotOptionsFromEnvironment(): TradingBotOptions {
     throw new Error(`invalid environment configuration: ${configurationErrors.join("; ")}`);
   }
 
+  const externalQuoteFilter = createPredictQuoteFilterFromEnv(
+    process.env,
+    CFG.ASSET_ID,
+    CFG.IS_TAKER,
+  );
   const options: TradingBotOptions = {
     wallet: resolveTradingWallet(),
     logLevel: CFG.LOG_LEVEL,
@@ -30,6 +36,7 @@ export function createBotOptionsFromEnvironment(): TradingBotOptions {
       timeoutMs: CFG.API_TIMEOUT_MS,
     },
     assetId: CFG.ASSET_ID,
+    externalQuoteFilter,
     controlSocketPath: process.env.CONTROL_SOCKET_PATH || defaultControlSocketPath(),
     flattenPausePath: process.env.FLATTEN_PAUSE_PATH || undefined,
     chainId: CFG.CHAIN_ID,

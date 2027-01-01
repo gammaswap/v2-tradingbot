@@ -43,6 +43,8 @@ vi.mock("@gammaswap/v2-exchange-sdk", async (importOriginal) => ({
 
 const { startOracleFeed } = await import("../src/runtime/oracle.js");
 const { runCoordinatorStep } = await import("../src/runtime/coordinator.js");
+const { ExternalTopOfBookSubscription } = await import("../src/runtime/externalTopOfBook.js");
+const { createPredictQuoteFilterFromEnv } = await import("../src/app/predictQuoteFilterFromEnv.js");
 const { SharpMoveProtection } = await import("../src/runtime/sharpMove.js");
 const { runMarketDataLoop } = await import("../src/runtime/marketData.js");
 const { STATE, startFlatten } = await import("../src/runtime/state.js");
@@ -935,6 +937,198 @@ describe("active quote batches", () => {
     );
     apiSendOrder.mockResolvedValue(accepted);
     apiCancelReplaceOrder.mockResolvedValue(replaced);
+  });
+
+  it.each([
+    { model: 1, bid: 480_500, age: 0, prices: [479_000, 522_000] },
+    { model: 2, bid: 480_500, age: 0, prices: [479_000, 522_000] },
+    { model: 2, bid: null, age: 0, prices: [522_000] },
+    { model: 2, bid: 480_500, age: 100, prices: [] },
+  ])(
+    "applies the external bounds before sizing quotes for model $model with bid $bid and age $age",
+    async ({ model, bid, age, prices }) => {
+      Object.assign(botContext.config, {
+        LADDER_PRICE_MODEL: model,
+        LOGIT_HALF_SPREAD: 0.05,
+        LEVEL_SPACING_NEAR: 2_000,
+      });
+      botContext.externalQuoteFilter = {
+        feed: { start: vi.fn() },
+        bufferTicks: 1,
+        staleAfterMs: 100,
+      };
+      botContext.state.externalTopOfBook = {
+        bestBid: bid,
+        bestAsk: 520_500,
+        verifiedAtMs: Date.now() - age,
+      };
+
+      await runBatch();
+
+      expect(apiSendOrder.mock.calls.map(([, order]) => order.price).sort((a, b) => a - b)).toEqual(
+        prices,
+      );
+    },
+  );
+
+  it("uses the env-configured Predict.fun quote and stops posting after an unmapped rollover", async () => {
+    const { state, config } = botContext;
+    Object.assign(config, {
+      LADDER_PRICE_MODEL: 2,
+      LOGIT_HALF_SPREAD: 0.05,
+      LEVEL_SPACING_NEAR: 2_000,
+    });
+    const filter = createPredictQuoteFilterFromEnv(
+      {
+        PREDICT_QUOTE_FILTER_ENABLED: "true",
+        PREDICT_API_KEY: "example-key",
+        PREDICT_MARKET_MAP: JSON.stringify([
+          { expiration: state.asset!.expiration.toString(), marketId: 789, outcome: "yes" },
+        ]),
+      },
+      config.ASSET_ID,
+      config.IS_TAKER,
+    )!;
+    botContext.externalQuoteFilter = filter;
+
+    const marketUrl = "https://api.predict.fun/v1/markets/789";
+    const fetchQuote = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (url === marketUrl) {
+        return Response.json({
+          success: true,
+          data: { id: 789, status: "REGISTERED", tradingStatus: "OPEN" },
+        });
+      }
+      if (url === `${marketUrl}/quote`) {
+        return Response.json({
+          success: true,
+          data: { marketId: 789, bestBid: [0.4805, 10], bestAsk: [0.5205, 10] },
+        });
+      }
+      throw new Error(`Unexpected Predict.fun request: ${String(url)}`);
+    });
+
+    const coordinator = flattenCoordinatorContext();
+    const subscription = new ExternalTopOfBookSubscription(filter, state, coordinator.queue);
+    const context = { ...coordinator, nextQuote: 0, externalTopOfBook: subscription };
+    const step = async () => {
+      const task = runWithBotContext(botContext, () => runCoordinatorStep(context));
+      await vi.advanceTimersByTimeAsync(0);
+      await task;
+    };
+
+    try {
+      await step();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(state.externalTopOfBook).toEqual({
+        bestBid: 480_500,
+        bestAsk: 520_500,
+        verifiedAtMs: Date.now(),
+      });
+      await step();
+      expect(apiSendOrder.mock.calls.map(([, order]) => order.price).sort((a, b) => a - b)).toEqual(
+        [479_000, 522_000],
+      );
+
+      // Install the market and book for the next epoch as the rollover would.
+      state.asset = asset(5n, { expiration: 1_700_001_800n });
+      state.epoch = 5n;
+      state.book = { ...state.book!, epoch: 5n };
+      installBookSnapshot(context.localBook, state.book);
+      setFairValue(500_000);
+      apiSendOrder.mockClear();
+      context.nextQuote = 0;
+
+      await step();
+      expect(state.externalTopOfBook).toBeNull();
+      expect(apiSendOrder).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fetchQuote.mock.calls.map(([url]) => url)).toEqual([marketUrl, `${marketUrl}/quote`]);
+    } finally {
+      subscription.close();
+    }
+  });
+
+  function enableExternalBounds() {
+    Object.assign(botContext.config, {
+      LADDER_PRICE_MODEL: 2,
+      LEVELS_PER_SIDE: 1,
+      LEVEL_SPACING_NEAR: 2_000,
+      QUOTE_REPRICE_TICKS: 10,
+      QUOTE_RESIZE_UNITS: 1_000,
+    });
+    botContext.externalQuoteFilter = {
+      feed: { start: vi.fn() },
+      bufferTicks: 1,
+      staleAfterMs: 100,
+    };
+    botContext.state.externalTopOfBook = {
+      bestBid: 498_000,
+      bestAsk: 502_000,
+      verifiedAtMs: Date.now(),
+    };
+  }
+
+  it("replaces a resting bid one tick beyond the external cap despite the normal threshold", async () => {
+    enableExternalBounds();
+    addPendingBuy("violating", 498_000);
+
+    await runBatch();
+
+    expect(apiCancelReplaceOrder.mock.calls[0]?.[1]).toMatchObject({
+      orderHash: "violating",
+      price: 497_000,
+    });
+  });
+
+  it("cancels a violating bid when the replacement price is cooling down", async () => {
+    enableExternalBounds();
+    addPendingBuy("violating", 498_000);
+    botContext.quoteCooldowns.start(
+      { assetId: "123", epoch: 4n, quoteSlot: "buy:497000" },
+      "test cooldown",
+    );
+    apiCancelOrder.mockResolvedValue({ data: { status: "CANCELLED" } });
+
+    await runBatch();
+
+    expect(apiCancelReplaceOrder).not.toHaveBeenCalled();
+    expect(apiCancelOrder.mock.calls[0]?.[2]).toBe("violating");
+  });
+
+  it.each([false, true])(
+    "checks the latest external bounds before maker submission (replacement=%s)",
+    async (replacement) => {
+      enableExternalBounds();
+      if (replacement) addPendingBuy("violating", 498_000);
+      const sent = vi.fn();
+      const submit = replacement ? apiCancelReplaceOrder : apiSendOrder;
+      submit.mockImplementation(async (_wallet, _order, prepare) => {
+        botContext.state.externalTopOfBook = null;
+        prepare("not-sent");
+        sent();
+        return accepted;
+      });
+
+      expect(await runBatch()).toBe("reprice");
+      expect(submit).toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("cancels resting quotes when the external feed is unavailable and the maker loop is gated", async () => {
+    enableExternalBounds();
+    botContext.state.externalTopOfBook = null;
+    addPendingBuy("violating", 498_000);
+    apiCancelOrder.mockResolvedValue({ data: { status: "CANCELLED" } });
+    const context = flattenCoordinatorContext();
+    context.bookReady = false;
+    context.queue.publish({ type: "external-top-of-book-changed" });
+
+    await runWithBotContext(botContext, () => runCoordinatorStep(context));
+
+    expect(apiCancelOrder.mock.calls[0]?.[2]).toBe("violating");
+    expect(apiSendOrder).not.toHaveBeenCalled();
   });
 
   it("reschedules expiry widening and replaces a resting quote one tick farther out", async () => {
